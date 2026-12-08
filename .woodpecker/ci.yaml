@@ -1,0 +1,16 @@
+when:
+  event: [push, pull_request]
+
+steps:
+  - name: lint
+    image: golang:1.25
+    commands:
+      - go vet ./...
+      - test -z $(gofmt -l .)
+
+  - name: build
+    image: golang:1.25
+    commands:
+      - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o mona-mcp ./cmd/mona-mcp
+    environment:
+      - CGO_ENABLED=0
