@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,6 +31,17 @@ const (
 	// countWalkBudget is the wall-clock bound on that walk, so a slow upstream
 	// cannot hold a server goroutine indefinitely.
 	countWalkBudget = 25 * time.Second
+
+	// upstreamTimeout bounds every single MoNA request. Some queries are
+	// pathologically slow upstream (unindexed InChIKey or metaData.value
+	// filters ran past 30-60 s on 2026-12-09); they must fail in bounded time
+	// with an actionable message instead of holding a caller and a goroutine.
+	upstreamTimeout = 20 * time.Second
+
+	// Response cache bounds; see respCache.
+	cacheTTL        = 5 * time.Minute
+	cacheMaxEntries = 1000
+	cacheMaxBytes   = 64 << 20
 )
 
 // searchCountCap is what a capped SearchCount can promise: pages x page size.
@@ -218,6 +230,10 @@ func (r *statusRecorder) WriteHeader(code int) {
 type MonaClient struct {
 	baseURL    string
 	httpClient *http.Client
+	// cache is optional: nil disables caching and request coalescing.
+	cache *respCache
+	// timeout bounds each upstream request; zero means upstreamTimeout.
+	timeout time.Duration
 }
 
 func NewMonaClient() *MonaClient {
@@ -226,7 +242,104 @@ func NewMonaClient() *MonaClient {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		cache: newRespCache(cacheTTL, cacheMaxEntries, cacheMaxBytes),
 	}
+}
+
+// upstreamError is a non-200 answer from MoNA. It is never cached.
+type upstreamError struct {
+	status int
+	body   string
+}
+
+func (e *upstreamError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.body) }
+
+func (c *MonaClient) requestTimeout() time.Duration {
+	if c.timeout > 0 {
+		return c.timeout
+	}
+	return upstreamTimeout
+}
+
+// fetchOnce performs one upstream GET. A non-200 answer is an *upstreamError.
+func (c *MonaClient) fetchOnce(ctx context.Context, endpoint string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	const maxBody = 64 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &upstreamError{status: resp.StatusCode, body: string(body)}
+	}
+	return body, nil
+}
+
+// getBody returns the 200 response body for endpoint, from the cache when it
+// holds a fresh copy, with identical concurrent requests coalesced. Every
+// upstream request is bounded by the per-request timeout; the error for a
+// timeout says what to do about it.
+func (c *MonaClient) getBody(ctx context.Context, endpoint string) ([]byte, error) {
+	timeout := c.requestTimeout()
+	var (
+		body []byte
+		err  error
+	)
+	if c.cache != nil {
+		body, err = c.cache.do(ctx, endpoint, timeout, func(fctx context.Context) ([]byte, error) {
+			return c.fetchOnce(fctx, endpoint)
+		})
+	} else {
+		fctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		body, err = c.fetchOnce(fctx, endpoint)
+	}
+	if err == nil {
+		return body, nil
+	}
+	var ue *upstreamError
+	if errors.As(err, &ue) {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		// The caller went away; that is not an upstream problem.
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return nil, &timeoutError{after: timeout}
+	}
+	return nil, fmt.Errorf("request failed: %w", err)
+}
+
+// timeoutError is a MoNA request that exceeded the per-request bound.
+type timeoutError struct{ after time.Duration }
+
+func (e *timeoutError) Error() string {
+	return fmt.Sprintf("MoNA did not answer within %s. The query is probably too expensive for the upstream "+
+		"database (unindexed InChIKey or metaData.value filters are the usual cause). Try a compound-name "+
+		"search (compound.names.name:'caffeine'), a SPLASH search (splash.splash:'splash10-...'), or a more "+
+		"specific filter", e.after.Round(time.Second))
+}
+
+func (c *MonaClient) getJSON(ctx context.Context, endpoint string, out interface{}) error {
+	body, err := c.getBody(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode failed: %w", err)
+	}
+	return nil
 }
 
 type Spectrum struct {
@@ -283,102 +396,98 @@ type Splash struct {
 	ID string `json:"id"`
 }
 
+// isPlainText reports whether a query is free text rather than a Spring-filter
+// expression. MoNA's /rest/spectra/search only accepts filter syntax (field:value,
+// quotes, parentheses, comparison operators); handed bare text such as "caffeine"
+// or an InChIKey it answers 500/400. Free text is what /rest/spectra/keyword is
+// for, so such queries are routed there instead of failing.
+func isPlainText(q string) bool {
+	return strings.TrimSpace(q) != "" && !strings.ContainsAny(q, ":'\"()<>=~!")
+}
+
 func (c *MonaClient) SearchSpectra(ctx context.Context, query string, page, size int) ([]Spectrum, error) {
-	endpoint := fmt.Sprintf("%s/rest/spectra/search?query=%s&page=%d&size=%d", c.baseURL, url.QueryEscape(query), page, size)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
-	if err != nil {
-		return nil, err
+	// WHY KEYWORD ONLY FOR PLAIN TEXT: /rest/spectra/keyword is a partial,
+	// fuzzy match over names and InChIKey ("caffeine" returns more spectra than
+	// the exact compound.names.name:'caffeine' filter, and it has no count
+	// endpoint). Swapping it in for a field-qualified filter would change which
+	// spectra come back, so it is used only where the filter endpoint has no
+	// valid answer at all.
+	route := "search"
+	if isPlainText(query) {
+		route = "keyword"
 	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
+	endpoint := fmt.Sprintf("%s/rest/spectra/%s?query=%s&page=%d&size=%d", c.baseURL, route, url.QueryEscape(query), page, size)
 
 	var spectra []Spectrum
-	if err := json.NewDecoder(resp.Body).Decode(&spectra); err != nil {
-		return nil, fmt.Errorf("decode failed: %w", err)
+	if err := c.getJSON(ctx, endpoint, &spectra); err != nil {
+		return nil, err
 	}
-
 	return spectra, nil
 }
 
 func (c *MonaClient) GetSpectrum(ctx context.Context, id string) (*Spectrum, error) {
-	endpoint := fmt.Sprintf("%s/rest/spectra/%s", c.baseURL, id)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("spectrum %s not found", id)
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
+	endpoint := fmt.Sprintf("%s/rest/spectra/%s", c.baseURL, url.PathEscape(id))
 
 	var spectrum Spectrum
-	if err := json.NewDecoder(resp.Body).Decode(&spectrum); err != nil {
-		return nil, fmt.Errorf("decode failed: %w", err)
+	if err := c.getJSON(ctx, endpoint, &spectrum); err != nil {
+		var ue *upstreamError
+		if errors.As(err, &ue) && ue.status == http.StatusNotFound {
+			return nil, fmt.Errorf("spectrum %s not found", id)
+		}
+		return nil, err
 	}
-
 	return &spectrum, nil
 }
 
 // SearchCount reports how many spectra match a query.
 //
-// WHY THIS DOES NOT USE /rest/spectra/search/count
+// The primary path is ONE request to /rest/spectra/search/count?query=..., which
+// honours the filter (verified 2026-12-09: compound.names.name:'caffeine' -> 6,
+// 'glucose' -> 11, a nonsense name -> 0, each equal to the result count of
+// /rest/spectra/search) and answers in about a second. The count is exact, so
+// the returned capped flag is false.
 //
-// That endpoint cannot answer the question. Probed 2026-12-09:
+// An older version of this code walked /rest/spectra/search page by page because
+// the count endpoint then ignored the filter and returned the whole-library
+// total. That is no longer true, but the walk is kept as a FALLBACK for when the
+// count call fails (older or misbehaving upstream, non-200, undecodable body).
+// It is not used when the count call timed out: the same query would almost
+// certainly stall the walk's first page too, and the caller would wait twice.
 //
-//	?query=                       -> 200, 3605024  (the whole library)
-//	?query=caffeine               -> 500
-//	?query=caffeine&field=name    -> 500
-//	?name=caffeine                -> 200, 3605024  (ignores the term)
+// # WHY THE FALLBACK WALK IS CAPPED
 //
-// It either errors on a real query or returns the unfiltered total, so a
-// caller asking "how many results for X?" would be told "3.6 million" — a
-// number that is true of the library and meaningless about the question.
-//
-// /rest/spectra/search does filter (compound.names.name:'caffeine' matches,
-// a nonsense term matches nothing), and it returns no total-count header, so
-// the count is derived by walking pages until a short page arrives. The page
-// size is the largest the API accepts, which keeps the walk to a handful of
-// requests for typical result sets, and the walk is capped so a very large
-// result set costs a bounded number of requests instead of running away.
-//
-// The returned count is therefore the number of matching spectra up to the
-// cap; CountIsCapped reports whether the true total may be higher.
-//
-// # WHY THE CAP IS SMALL
-//
-// The first version of this walk allowed 100 pages of 100, which let one
-// unauthenticated public tool call fan out into 100 sequential upstream
-// requests. The per-client rate limiter and nginx's limit_req each count ONE
-// MCP request per token, so neither bounds the amplification: a caller inside
-// both budgets could still drive thousands of upstream fetches and pin a server
-// goroutine for the whole walk. 10 pages of 100 bounds the worst case at 10
-// requests, which is enough to answer "how many are there?" for ordinary
-// queries and refuses to be a load generator against a shared service.
+// The walk fetches pages of 100 until a short page arrives, so its result is
+// the number of matches up to the cap, and the capped flag says when the true
+// total may be higher. It is capped at searchCountPages because the per-client
+// rate limiter and nginx's limit_req each count ONE MCP request per token, so
+// neither sees fan-out: an uncapped walk would let one unauthenticated call
+// drive many sequential upstream requests and pin a goroutine for all of them.
+// 10 pages x 100 bounds the worst case at 10 requests, and countWalkBudget
+// bounds it in wall-clock time. The count endpoint path has no such
+// amplification: it is a single request.
 func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, bool, error) {
+	// Free text has no count endpoint (it is not a filter, so /search/count
+	// answers 500); count it by walking the keyword results, capped as below.
+	if isPlainText(query) {
+		return c.searchCountWalk(ctx, query)
+	}
+	endpoint := fmt.Sprintf("%s/rest/spectra/search/count?query=%s", c.baseURL, url.QueryEscape(query))
+	var n int64
+	err := c.getJSON(ctx, endpoint, &n)
+	if err == nil {
+		return n, false, nil
+	}
+	var te *timeoutError
+	if errors.As(err, &te) || ctx.Err() != nil {
+		return 0, false, err
+	}
+	return c.searchCountWalk(ctx, query)
+}
+
+func (c *MonaClient) searchCountWalk(ctx context.Context, query string) (int64, bool, error) {
 	const (
 		pageSize = 100 // the API's accepted maximum for /rest/spectra/search
-		maxPages = 10  // bound the amplification: 10 pages x 100 = 1000 results
+		maxPages = searchCountPages
 	)
 
 	// One caller must not be able to hold a goroutine hostage by making the
@@ -412,27 +521,10 @@ func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, bool
 func (c *MonaClient) ListSpectra(ctx context.Context, page, size int) ([]Spectrum, error) {
 	endpoint := fmt.Sprintf("%s/rest/spectra?page=%d&size=%d", c.baseURL, page, size)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
-	if err != nil {
+	var spectra []Spectrum
+	if err := c.getJSON(ctx, endpoint, &spectra); err != nil {
 		return nil, err
 	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
-	var spectra []Spectrum
-	if err := json.NewDecoder(resp.Body).Decode(&spectra); err != nil {
-		return nil, fmt.Errorf("decode failed: %w", err)
-	}
-
 	return spectra, nil
 }
 
@@ -620,9 +712,9 @@ func (t *Tools) listSpectra(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 
 // TotalSpectra reports the size of the whole library.
 //
-// This is the one question /rest/spectra/search/count can answer: with an empty
-// query it returns the total and nothing else, which is exactly right here.
-// (It cannot answer a filtered count — see SearchCount for the probe results.)
+// With an empty query /rest/spectra/search/count returns the whole-library
+// total. It deliberately bypasses the response cache: the healthz refresher must
+// observe the upstream's real state each time, not a cached success.
 func (c *MonaClient) TotalSpectra(ctx context.Context) (int64, error) {
 	endpoint := fmt.Sprintf("%s/rest/spectra/search/count?query=", c.baseURL)
 
@@ -744,7 +836,7 @@ func newServer(tools *Tools, version string) *mcpserver.MCPServer {
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(true),
-		mcp.WithDescription("Search MoNA spectra by compound name, InChIKey, or metadata using Spring-filter query syntax"),
+		mcp.WithDescription("Search MoNA spectra by compound name, InChIKey, or metadata using Spring-filter query syntax. A plain-text query without filter syntax (e.g. caffeine, or an InChIKey) is run as a partial keyword match instead. Slow upstream queries (unindexed InChIKey or metaData.value filters) fail after 20 s with a suggestion."),
 		mcp.WithString("query", mcp.Required(), mcp.Description("Spring-filter query (e.g., compound.names.name:'caffeine')")),
 		mcp.WithNumber("page", mcp.Description("Page number (0-indexed, default: 0)")),
 		mcp.WithNumber("size", mcp.Description("Page size (default: 10, max: 100)")),
@@ -766,7 +858,7 @@ func newServer(tools *Tools, version string) *mcpserver.MCPServer {
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(true),
-		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form required)"),
+		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form recommended; exact, one upstream request). Plain text is counted by keyword match, capped at 1000"),
 		mcp.WithString("query", mcp.Required(),
 			mcp.Description("Spring-filter query, e.g. compound.names.name:'caffeine'")),
 	), tools.searchCount)
