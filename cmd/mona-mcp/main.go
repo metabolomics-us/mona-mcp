@@ -21,7 +21,19 @@ import (
 
 const (
 	monaBaseURL = "https://mona.fiehnlab.ucdavis.edu"
+
+	// searchCountPages is the ceiling on the pagination walk behind
+	// mona_search_count. See SearchCount for why the amplification is bounded:
+	// one public MCP call must not fan out into many upstream requests, because
+	// the rate limiter counts one request per token and cannot see the fan-out.
+	searchCountPages = 10
+	// countWalkBudget is the wall-clock bound on that walk, so a slow upstream
+	// cannot hold a server goroutine indefinitely.
+	countWalkBudget = 25 * time.Second
 )
+
+// searchCountCap is what a capped SearchCount can promise: pages x page size.
+const searchCountCap = searchCountPages * 100
 
 // Rate limiting per IP
 type rateLimiter struct {
@@ -332,19 +344,35 @@ func (c *MonaClient) GetSpectrum(ctx context.Context, id string) (*Spectrum, err
 //
 // The returned count is therefore the number of matching spectra up to the
 // cap; CountIsCapped reports whether the true total may be higher.
+//
+// # WHY THE CAP IS SMALL
+//
+// The first version of this walk allowed 100 pages of 100, which let one
+// unauthenticated public tool call fan out into 100 sequential upstream
+// requests. The per-client rate limiter and nginx's limit_req each count ONE
+// MCP request per token, so neither bounds the amplification: a caller inside
+// both budgets could still drive thousands of upstream fetches and pin a server
+// goroutine for the whole walk. 10 pages of 100 bounds the worst case at 10
+// requests, which is enough to answer "how many are there?" for ordinary
+// queries and refuses to be a load generator against a shared service.
 func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, bool, error) {
 	const (
 		pageSize = 100 // the API's accepted maximum for /rest/spectra/search
-		maxPages = 100 // bound the walk: 100 pages x 100 = 10k results
+		maxPages = 10  // bound the amplification: 10 pages x 100 = 1000 results
 	)
+
+	// One caller must not be able to hold a goroutine hostage by making the
+	// walk drag on; the request context alone is not a deadline here.
+	walkCtx, cancel := context.WithTimeout(ctx, countWalkBudget)
+	defer cancel()
 
 	total := int64(0)
 	for page := 0; page < maxPages; page++ {
-		if ctx.Err() != nil {
-			return total, false, ctx.Err()
+		if walkCtx.Err() != nil {
+			return total, true, walkCtx.Err()
 		}
 
-		batch, err := c.SearchSpectra(ctx, query, page, pageSize)
+		batch, err := c.SearchSpectra(walkCtx, query, page, pageSize)
 		if err != nil {
 			return 0, false, err
 		}
@@ -528,7 +556,8 @@ func (t *Tools) searchCount(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	// would be the same class of lie as the old endpoint's unfiltered total.
 	if capped {
 		return mcp.NewToolResultText(fmt.Sprintf(
-			"At least %d results (capped at 10000; narrow the query for an exact count)", count)), nil
+			"At least %d results (capped at %d; narrow the query for an exact count)",
+			count, searchCountCap)), nil
 	}
 
 	return mcp.NewToolResultText(fmt.Sprintf("Total results: %d", count)), nil
@@ -619,6 +648,34 @@ func (t *Tools) serviceInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	return mcp.NewToolResultText(string(jsonBytes)), nil
 }
 
+// livez reports whether THIS PROCESS is serving, and nothing else.
+//
+// This is deliberately not /healthz. healthz asks the MoNA upstream how many
+// spectra it holds and answers 503 when that fails — correct for a status
+// endpoint a human reads, fatal for a Docker HEALTHCHECK, which decides whether
+// to restart the container. The two questions must not share a route:
+//
+//   - healthz makes an upstream call with a 30s client timeout before it writes
+//     any byte, so a slow upstream means no response at all within Docker's
+//     3s probe timeout. Accepting a 503 status does not help, because a slow
+//     upstream never sends one.
+//   - The upstream count query measured 2.99s against that 2s window on
+//     2026-12-09, so a perfectly healthy mona-mcp was marked unhealthy.
+//
+// Restarting this container cannot repair mona.fiehnlab.ucdavis.edu, and doing
+// it in a loop only takes the portal probe down with it. So livez touches no
+// network at all: it writes a fixed body and returns. Any HTTP response from
+// this route proves the process is listening and serving.
+func livez(version string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "ok",
+			"version": version,
+		})
+	}
+}
+
 func healthz(client *MonaClient, version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		count, err := client.TotalSpectra(r.Context())
@@ -703,6 +760,9 @@ func main() {
 
 	http.Handle("/mcp", mcpHandler)
 	http.Handle("/healthz", healthz(client, version))
+	// Liveness for the container's HEALTHCHECK: no upstream call, so a slow
+	// MoNA API cannot make a healthy server look broken. See livez.
+	http.Handle("/livez", livez(version))
 
 	port := ":8080"
 	if p := os.Getenv("PORT"); p != "" {

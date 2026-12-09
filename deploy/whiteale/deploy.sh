@@ -51,10 +51,15 @@ HOST_PORT=8082
 CONTAINER_PORT=8080
 DOMAIN=mona.mcp.metabolomics.us
 PUBLIC_URL="https://${DOMAIN}"
-NGINX_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nginx-mona-mcp.conf"
+NGINX_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/deploy/nginx-mona-mcp.conf"
 NGINX_DST=/etc/nginx/conf.d/mona-mcp.conf
 # The head is x86_64; anything else must not be deployed (defect 1).
 TARGET_ARCH=amd64
+# uname -m reports the kernel machine name, which is x86_64 on this head, while
+# the Docker and Go arch names say amd64. Comparing the two directly can never
+# match, so the preflight would have died on the very host it targets — in every
+# mode, including --verify and --rollback.
+HOST_ARCH="$(uname -m)"
 
 log()  { printf '==> %s\n' "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -68,9 +73,12 @@ preflight() {
   have docker   || die "docker is not installed"
   have nginx -t || have nginx || die "nginx is not installed"
   # Build on this host so the artifact's arch matches the host by construction.
-  [ "$(uname -m)" = "${TARGET_ARCH}" ] || \
-    die "host is $(uname -m), expected ${TARGET_ARCH}; this script builds a native image"
-  log "host arch $(uname -m) matches target ${TARGET_ARCH}"
+  case "${HOST_ARCH}" in
+    x86_64 | amd64) ;;
+    *) die "host is ${HOST_ARCH}, expected x86_64/amd64; this script builds a native image" ;;
+  esac
+  log "host arch ${HOST_ARCH} matches target ${TARGET_ARCH}"
+  [ -f "${NGINX_SRC}" ] || die "nginx vhost source not found at ${NGINX_SRC}"
 }
 
 # --- build -------------------------------------------------------------------
@@ -104,27 +112,34 @@ deploy_container() {
   log "starting ${CONTAINER}"
   priv docker compose -f "${OPT_DIR}/docker-compose.yml" up -d --remove-orphans
 
-  log "waiting for /healthz on 127.0.0.1:${HOST_PORT}"
-  local i
+  log "waiting for /livez on 127.0.0.1:${HOST_PORT}"
+  local i st
+  # /livez, not /healthz: this is a startup wait, so it must not be held hostage
+  # to the upstream. /healthz answers 503 (or nothing, within 3s) when MoNA is
+  # slow, which would make a good deploy look like a failed one.
   for i in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${HOST_PORT}/healthz" >/dev/null 2>&1; then
-      log "healthz is up after ${i}s"
-      return 0
+    if curl -fsS "http://127.0.0.1:${HOST_PORT}/livez" >/dev/null 2>&1; then
+      log "server is answering after ${i}s"
+      break
     fi
     sleep 1
   done
-  # Do not leave a broken container running: show why, then bail.
-  log "healthz never came up; container state:"
-  priv docker ps -a --filter "name=${CONTAINER}" \
-    --format '{{.Names}} {{.Status}} {{.Ports}}' || true
-  priv docker logs --tail 30 "${CONTAINER}" 2>&1 || true
-  die "container failed its health gate"
+  if [ "${i}" -ge 30 ]; then
+    # Do not leave a broken container running: show why, then bail.
+    log "server never came up; container state:"
+    priv docker ps -a --filter "name=${CONTAINER}" \
+      --format '{{.Names}} {{.Status}} {{.Ports}}' || true
+    priv docker logs --tail 30 "${CONTAINER}" 2>&1 || true
+    die "container did not start"
+  fi
 
   # The health gate must pass, not merely start: `unhealthy` for 615 probes is
-  # what an un-gated deploy looks like.
+  # what an un-gated deploy looks like. This block used to be unreachable — the
+  # loop above returned first — so the gate that would have caught the 615-probe
+  # incident never ran.
   log "waiting for the Docker HEALTHCHECK to report healthy"
+  st=unknown
   for i in $(seq 1 12); do
-    local st
     st="$(priv docker inspect "${CONTAINER}" --format '{{.State.Health.Status}}' 2>/dev/null || echo unknown)"
     case "${st}" in
       healthy)   log "healthcheck: healthy"; return 0 ;;
@@ -132,7 +147,11 @@ deploy_container() {
     esac
     sleep 5
   done
-  log "healthcheck still ${st:-unknown} after 60s (continuing; not fatal)"
+  log "healthcheck still ${st} after 60s; failing the deploy rather than"
+  log "reporting success for a container that never became healthy"
+  priv docker ps --filter "name=${CONTAINER}" \
+    --format '{{.Names}} {{.Status}} {{.Ports}}' || true
+  die "healthcheck never reported healthy (last status: ${st})"
 }
 
 # --- nginx -------------------------------------------------------------------

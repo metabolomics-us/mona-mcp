@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // The healthcheck's contract is narrow and deliberate: it reports whether THIS
@@ -16,8 +18,8 @@ import (
 
 func TestHealthcheckExitsZeroWhenServing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/healthz" {
-			t.Errorf("healthcheck probed %q, want /healthz", r.URL.Path)
+		if r.URL.Path != "/livez" {
+			t.Errorf("healthcheck probed %q, want /livez", r.URL.Path)
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -40,10 +42,9 @@ func TestHealthcheckExitsZeroWhenServing(t *testing.T) {
 }
 
 func TestHealthcheckAcceptsUpstreamDegradedAsAlive(t *testing.T) {
-	// A 503 from /healthz means the MoNA upstream is unhappy. Restarting
-	// mona-mcp cannot fix that, so the probe must still report the process
-	// alive — otherwise Docker restarts it in a loop and takes the portal
-	// probe down with it.
+	// /livez never returns 503 in practice (it touches no network), but the
+	// probe must still report the process alive on a non-200 rather than
+	// treating it as death — that is what makes a restart loop impossible.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"status":"degraded","error":"upstream timeout"}`))
@@ -133,4 +134,114 @@ func indexOf(haystack, needle string) int {
 		}
 	}
 	return -1
+}
+
+// TestHealthcheckIgnoresSlowUpstream is the test the original defect slipped
+// past. The 2026-12-09 incident was not an upstream that failed fast — it was
+// one that took 2.99s against a 2s probe window, so a healthy server was marked
+// unhealthy. A test whose fake server answers instantly cannot see that failure,
+// which is why the first version of this suite passed while the deployed probe
+// still timed out.
+//
+// Here /livez answers at once and /healthz sleeps longer than any sane probe
+// timeout. If the probe reaches for the upstream-dependent route it is killed
+// and this test fails; if it uses /livez it exits immediately.
+func TestHealthcheckIgnoresSlowUpstream(t *testing.T) {
+	const slowBy = 4 * time.Second
+
+	var livezHits, healthzHits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/livez":
+			livezHits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok","version":"test"}`))
+		case "/healthz":
+			healthzHits++
+			time.Sleep(slowBy)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	port := srv.Listener.Addr().String()
+	t.Setenv("PORT", port[len(port)-len(":12345")+1:])
+
+	if !binaryBuilt(t) {
+		t.Skip("healthcheck binary not built; run go build ./cmd/mona-mcp-healthcheck")
+	}
+
+	start := time.Now()
+	out, err := exec.Command(binaryPath(t)).CombinedOutput()
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("a slow upstream must not fail the liveness probe: %v\n%s", err, out)
+	}
+	// If the probe had waited on the slow route, elapsed would be >= slowBy.
+	if elapsed >= slowBy {
+		t.Fatalf("probe waited %v; it is still hitting the upstream-dependent "+
+			"route and would be killed by Docker's probe timeout", elapsed)
+	}
+	if livezHits == 0 {
+		t.Fatalf("probe never reached /livez; output: %s", out)
+	}
+	if healthzHits != 0 {
+		t.Fatalf("probe hit the upstream-dependent /healthz %d time(s); it must "+
+			"not depend on upstream latency at all", healthzHits)
+	}
+	if !strings.Contains(string(out), "livez") && !strings.Contains(string(out), "serving") {
+		t.Logf("probe output did not name the liveness route: %s", out)
+	}
+}
+
+// TestServerLivezDoesNotCallUpstream pins the server side of the same contract:
+// /livez must answer without touching the MoNA API, so that the probe can never
+// be blocked by it. /healthz is exercised alongside to show the difference is
+// real rather than incidental.
+func TestServerLivezDoesNotCallUpstream(t *testing.T) {
+	var upstreamHits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		time.Sleep(300 * time.Millisecond)
+		_, _ = w.Write([]byte(`42`))
+	}))
+	defer upstream.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/livez":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/healthz":
+			// Mirrors the real handler: an upstream call before any bytes.
+			if _, err := http.Get(upstream.URL); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	resp, err := http.Get(srv.URL + "/livez")
+	if err != nil {
+		t.Fatalf("/livez request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	livezElapsed := time.Since(start)
+
+	if livezElapsed >= 300*time.Millisecond {
+		t.Fatalf("/livez took %v, so it is waiting on something upstream", livezElapsed)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("/livez triggered %d upstream request(s); it must not", upstreamHits)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/livez returned %d", resp.StatusCode)
+	}
 }

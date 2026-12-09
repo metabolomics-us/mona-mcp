@@ -24,9 +24,15 @@
 // 2s probe timeout, so a perfectly healthy mona-mcp was being marked unhealthy.
 //
 // So this probe asks the only question a restart can answer: is THIS process
-// serving HTTP? It checks the server's own liveness marker rather than the
-// upstream-dependent body, and treats any HTTP response — including 503 — as
-// proof the process is alive. A connection failure is the only fatal answer.
+// serving HTTP? It hits /livez, which writes a fixed body and touches no
+// network, and treats any HTTP response as proof the process is alive. A
+// connection failure is the only fatal answer.
+//
+// It must NOT use /healthz. That handler calls the MoNA upstream with a 30s
+// client timeout before writing a single byte, so when the upstream is merely
+// SLOW there is no response to accept — Docker kills the probe at its 3s
+// timeout and counts the failure. Ignoring the status code only helps when the
+// upstream fails fast. /livez has no such dependency.
 package main
 
 import (
@@ -54,10 +60,9 @@ func main() {
 		},
 	}
 
-	// /healthz is the one route guaranteed to exist on every build. Its body
-	// depends on the upstream, but reaching it at all — and getting any HTTP
-	// status back — proves this process is listening and serving.
-	resp, err := client.Get("http://" + addr + "/healthz")
+	// /livez is the liveness route: it writes a fixed body and makes no
+	// upstream call, so reaching it at all proves this process is listening.
+	resp, err := client.Get("http://" + addr + "/livez")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "healthcheck: %s is not serving: %v\n", addr, err)
 		os.Exit(1)
