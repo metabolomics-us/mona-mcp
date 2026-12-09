@@ -82,24 +82,72 @@ preflight() {
 }
 
 # --- build -------------------------------------------------------------------
+# Record the image the RUNNING container is using as the rollback target.
+#
+# This must not be "whatever latest points at". latest is a build artifact, and
+# --build moves it without restarting anything: saving latest as prev would
+# record an image that was never deployed, point latest at that undeployed build,
+# and then prune the image that actually served traffic on the next deploy. A
+# deploy that fails its health gate does the same thing — the broken image
+# becomes prev and the last good one is deleted, which is exactly when rollback
+# matters most.
+#
+# The running container's image ID is the only fact that says what served
+# traffic, so that is what gets preserved. Called only from deploy paths.
+save_rollback_target() {
+  # Already recorded? Leave it alone. Recording twice would either keep a
+  # never-deployed image or churn the tag for no benefit.
+  if priv docker images "${IMAGE%:*}" --format '{{.Tag}}' 2>/dev/null | grep -q '^prev-'; then
+    log "a rollback target is already recorded; leaving it alone"
+    return 0
+  fi
+
+  local running_id prev_tag
+  running_id="$(priv docker inspect "${CONTAINER}" --format '{{.Image}}' 2>/dev/null || true)"
+  if [ -z "${running_id}" ]; then
+    log "no running container; first deploy has nothing to roll back to"
+    return 0
+  fi
+
+  prev_tag="${IMAGE%:*}:prev-$(date -u +%Y%m%dT%H%M%SZ)"
+  # Tag by the image's own repo tag when it has one, and by ID otherwise. The
+  # ID form is what `docker inspect .Image` reports, and tagging by it is what
+  # preserves an image whose only tag has since moved to a newer build.
+  if ! priv docker tag "${running_id}" "${prev_tag}" 2>/dev/null; then
+    # The image behind the container is gone (already pruned by an earlier run).
+    # Say so rather than logging a success that did not happen: a rollback target
+    # that only exists in the log is worse than none, because it looks safe.
+    log "WARNING: could not preserve ${running_id:0:19}; no rollback target for this deploy"
+    return 0
+  fi
+  log "preserving the running image ${running_id:0:19} as ${prev_tag}"
+
+  # Prove the tag exists before claiming it does.
+  if ! priv docker image inspect "${prev_tag}" >/dev/null 2>&1; then
+    log "WARNING: tag ${prev_tag} did not stick; no rollback target for this deploy"
+    return 0
+  fi
+
+  # Keep one: more would accumulate forever on a repeatedly-deployed host.
+  #
+  # Deliberately NOT `| sort | head -n -1`. That idiom deletes the only entry
+  # when there is just one, so on a host with a single previous image the prune
+  # removed the tag it had just written and the rollback target vanished —
+  # observed on the host. tail -n +2 keeps all but the newest and is a no-op at
+  # one tag.
+  local keep
+  keep="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
+    | grep '^prev-' | sort -r | tail -n +2 || true)"
+  if [ -n "${keep}" ]; then
+    while read -r old; do
+      [ -n "${old}" ] && priv docker rmi "${IMAGE%:*}:${old}" >/dev/null 2>&1 || true
+    done <<< "${keep}"
+  fi
+  return 0
+}
+
 build_image() {
   log "building ${IMAGE} for linux/${TARGET_ARCH}"
-
-  # Keep a way back. Every build re-tags mona-mcp:latest, so without this the
-  # previous image becomes a dangling <none>:<none> that `docker images mona-mcp`
-  # does not list — which is how --rollback came to have nothing to roll back to.
-  # It could never have worked: no step ever created a second tag.
-  if priv docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-    local prev_tag
-    prev_tag="prev-$(date -u +%Y%m%dT%H%M%SZ)"
-    log "retagging the current image as ${IMAGE%:*}:${prev_tag} before rebuilding"
-    priv docker tag "${IMAGE}" "${IMAGE%:*}:${prev_tag}"
-    # Only one previous image is kept; more would accumulate forever on a
-    # repeatedly-deployed host.
-    priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
-      | grep '^prev-' | sort | head -n -1 \
-      | while read -r old; do priv docker rmi "${IMAGE%:*}:${old}" >/dev/null 2>&1 || true; done
-  fi
 
   # --platform is not optional: see defect 1. buildx --load keeps the result in
   # the docker daemon so compose can see it.
@@ -252,8 +300,9 @@ verify() {
 # --- rollback ----------------------------------------------------------------
 rollback() {
   log "restoring the most recent previous image"
-  # build_image retags the outgoing image as prev-<timestamp> before it builds,
-  # so exactly one is available here. Sorting descending picks the newest.
+  # deploy_container preserves the image that was actually serving, tagged
+  # prev-<timestamp>, immediately before replacing it. Sorting descending picks
+  # the newest.
   local prev
   prev="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
     | grep '^prev-' | sort -r | head -1 || true)"
@@ -289,6 +338,10 @@ main() {
       rollback
       ;;
     deploy)
+      # Preserve what is serving BEFORE the build moves latest. After the build
+      # the container is still on the old image, but latest already names the
+      # new one, so the distinction has to be captured now.
+      save_rollback_target
       build_image
       # nginx before the cert step: the ACME challenge location must exist
       # before webroot renewal can be proven.
