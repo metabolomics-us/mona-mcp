@@ -95,13 +95,6 @@ preflight() {
 # The running container's image ID is the only fact that says what served
 # traffic, so that is what gets preserved. Called only from deploy paths.
 save_rollback_target() {
-  # Already recorded? Leave it alone. Recording twice would either keep a
-  # never-deployed image or churn the tag for no benefit.
-  if priv docker images "${IMAGE%:*}" --format '{{.Tag}}' 2>/dev/null | grep -q '^prev-'; then
-    log "a rollback target is already recorded; leaving it alone"
-    return 0
-  fi
-
   local running_id prev_tag
   running_id="$(priv docker inspect "${CONTAINER}" --format '{{.Image}}' 2>/dev/null || true)"
   if [ -z "${running_id}" ]; then
@@ -109,10 +102,16 @@ save_rollback_target() {
     return 0
   fi
 
-  prev_tag="${IMAGE%:*}:prev-$(date -u +%Y%m%dT%H%M%SZ)"
-  # Tag by the image's own repo tag when it has one, and by ID otherwise. The
-  # ID form is what `docker inspect .Image` reports, and tagging by it is what
-  # preserves an image whose only tag has since moved to a newer build.
+  # Re-tag on EVERY deploy, replacing the previous target. The point is to
+  # preserve the image that was serving immediately before THIS deploy, so a
+  # target left over from an earlier deploy is exactly the wrong thing to keep:
+  # with an early return here, deploy 3 would roll back to image 1 instead of
+  # image 2, and the last good build would be unrecoverable. Replacing is also
+  # what keeps the count at one, so no prune is needed at all.
+  prev_tag="${IMAGE%:*}:prev"
+  # Plain `docker tag` overwrites an existing tag; docker has no --force flag
+  # (confirmed against docker 29.9.1 on the host), so passing one fails the whole
+  # command and the target is silently lost.
   if ! priv docker tag "${running_id}" "${prev_tag}" 2>/dev/null; then
     # The image behind the container is gone (already pruned by an earlier run).
     # Say so rather than logging a success that did not happen: a rollback target
@@ -120,28 +119,23 @@ save_rollback_target() {
     log "WARNING: could not preserve ${running_id:0:19}; no rollback target for this deploy"
     return 0
   fi
-  log "preserving the running image ${running_id:0:19} as ${prev_tag}"
 
-  # Prove the tag exists before claiming it does.
+  # Drop the previous target only after the new one is confirmed, so a failure
+  # here cannot leave nothing at all.
+  local stale
+  stale="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
+    | grep '^prev-' | grep -v '^prev$' || true)"
+
   if ! priv docker image inspect "${prev_tag}" >/dev/null 2>&1; then
     log "WARNING: tag ${prev_tag} did not stick; no rollback target for this deploy"
     return 0
   fi
+  log "preserving the running image ${running_id:0:19} as ${prev_tag}"
 
-  # Keep one: more would accumulate forever on a repeatedly-deployed host.
-  #
-  # Deliberately NOT `| sort | head -n -1`. That idiom deletes the only entry
-  # when there is just one, so on a host with a single previous image the prune
-  # removed the tag it had just written and the rollback target vanished —
-  # observed on the host. tail -n +2 keeps all but the newest and is a no-op at
-  # one tag.
-  local keep
-  keep="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
-    | grep '^prev-' | sort -r | tail -n +2 || true)"
-  if [ -n "${keep}" ]; then
+  if [ -n "${stale}" ]; then
     while read -r old; do
       [ -n "${old}" ] && priv docker rmi "${IMAGE%:*}:${old}" >/dev/null 2>&1 || true
-    done <<< "${keep}"
+    done <<< "${stale}"
   fi
   return 0
 }
@@ -175,7 +169,16 @@ deploy_container() {
   priv chown "$(id -un):$(id -gn)" "${OPT_DIR}/docker-compose.yml"
 
   log "starting ${CONTAINER}"
-  priv docker compose -f "${OPT_DIR}/docker-compose.yml" up -d --remove-orphans
+  # --force-recreate is not optional. The compose file names the image
+  # mona-mcp:latest, and a build replaces what that tag points at without
+  # changing the name. Compose therefore sees no change in the desired state and
+  # reuses the existing container: the build finishes, the deploy reports
+  # success, and the OLD image is still serving. Observed on the host — latest
+  # was e54802a7c458 while the container ran f67bfe95db40, three deploys later.
+  # A rollback tag built on that assumption is also wrong, because it records an
+  # image that was never the one serving.
+  priv docker compose -f "${OPT_DIR}/docker-compose.yml" up -d \
+    --remove-orphans --force-recreate
 
   log "waiting for /livez on 127.0.0.1:${HOST_PORT}"
   local i st
@@ -299,13 +302,11 @@ verify() {
 
 # --- rollback ----------------------------------------------------------------
 rollback() {
-  log "restoring the most recent previous image"
-  # deploy_container preserves the image that was actually serving, tagged
-  # prev-<timestamp>, immediately before replacing it. Sorting descending picks
-  # the newest.
+  log "restoring the previous image"
+  # save_rollback_target retags the serving image as mona-mcp:prev on every
+  # deploy, so exactly one such tag exists and there is no ordering to guess.
   local prev
-  prev="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
-    | grep '^prev-' | sort -r | head -1 || true)"
+  prev="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' | grep -x 'prev' || true)"
   [ -n "${prev}" ] || die "no previous mona-mcp image to roll back to"
   log "current latest is $(priv docker image inspect "${IMAGE}" --format '{{.Id}}' 2>/dev/null || echo absent)"
   log "restoring mona-mcp:${prev}"
