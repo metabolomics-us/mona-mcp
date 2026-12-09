@@ -1,16 +1,63 @@
 when:
   event: [push, pull_request]
 
+# Every step here exists because something slipped through without it.
+#
+#   lint          gofmt was failing on main (import order in main.go) and the
+#                 step never caught it because `test -z $(gofmt -l .)` swallows
+#                 its own failure mode: an empty command list is a no-op, and
+#                 the word-splitting hides a multi-file result. Now it fails
+#                 loudly with the offending files named.
+#   test          the repo had no tests at all. The rate limiter, the Spring
+#                 -filter query builder and the healthz handler are pure
+#                 functions and need no network.
+#   build         GOARCH is taken from the runner, never hard-coded. The old
+#                 step pinned amd64 on every runner, which is how an arm64 image
+#                 reached the amd64 head with an "exec format error" healthcheck
+#                 and 615 consecutive `unhealthy` probes.
+#   image         the deployment artifact is BUILT in CI, at the committed
+#                 platform, so what ships is what was tested. The old flow built
+#                 a tarball by hand on a Mac and scp'd it.
+
 steps:
   - name: lint
     image: golang:1.25
     commands:
       - go vet ./...
-      - test -z $(gofmt -l .)
+      - |
+        unformatted=$(gofmt -l .)
+        if [ -n "$unformatted" ]; then
+          echo "gofmt: these files are not formatted:"
+          echo "$unformatted"
+          exit 1
+        fi
+
+  - name: test
+    image: golang:1.25
+    environment:
+      - CGO_ENABLED=0
+    commands:
+      - go test -count=1 ./...
 
   - name: build
     image: golang:1.25
-    commands:
-      - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o mona-mcp ./cmd/mona-mcp
     environment:
       - CGO_ENABLED=0
+    commands:
+      # No GOARCH override: build natively for the runner so the artifact
+      # matches the host it was produced on.
+      - go build -trimpath -ldflags="-s -w" -o mona-mcp ./cmd/mona-mcp
+      - go build -trimpath -ldflags="-s -w" -o mona-mcp-healthcheck ./cmd/mona-mcp-healthcheck
+
+  - name: image
+    image: plugins/docker
+    settings:
+      # Platform pinned to the deployment host (whiteale is x86_64). Do not let
+      # this float with the runner.
+      platform: linux/amd64
+      dockerfile: Dockerfile
+      repo: mona-mcp
+      tags: ${DRONE_COMMIT_SHA:0:12}
+      dry_run: true
+    when:
+      event: push

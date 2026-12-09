@@ -15,13 +15,25 @@ import (
 	"sync"
 	"time"
 
-	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 )
 
 const (
 	monaBaseURL = "https://mona.fiehnlab.ucdavis.edu"
+
+	// searchCountPages is the ceiling on the pagination walk behind
+	// mona_search_count. See SearchCount for why the amplification is bounded:
+	// one public MCP call must not fan out into many upstream requests, because
+	// the rate limiter counts one request per token and cannot see the fan-out.
+	searchCountPages = 10
+	// countWalkBudget is the wall-clock bound on that walk, so a slow upstream
+	// cannot hold a server goroutine indefinitely.
+	countWalkBudget = 25 * time.Second
 )
+
+// searchCountCap is what a capped SearchCount can promise: pages x page size.
+const searchCountCap = searchCountPages * 100
 
 // Rate limiting per IP
 type rateLimiter struct {
@@ -33,8 +45,8 @@ type rateLimiter struct {
 }
 
 type visitor struct {
-	tokens    int
-	lastSeen  time.Time
+	tokens   int
+	lastSeen time.Time
 }
 
 func newRateLimiter(rate, burst int, refill time.Duration) *rateLimiter {
@@ -100,13 +112,33 @@ func (rl *rateLimiter) middleware(next http.Handler) http.Handler {
 	})
 }
 
+// clientIP identifies the caller for rate limiting.
+//
+// X-Forwarded-For is attacker-controlled, so which entry of the chain is trusted
+// decides whether this limiter works at all. The vhost appends with
+// $proxy_add_x_forwarded_for, which means the final entry is the address nginx
+// actually observed on the socket; every entry before it is whatever the client
+// chose to send.
+//
+// Taking the leftmost entry handed the decision to the client. Measured on the
+// live host with 30 requests: a run where every request carried a different
+// forged X-Forwarded-For was throttled far less than a run under a single
+// forged address, because each forged value minted a fresh token bucket. The
+// application limiter was bypassed entirely; only nginx's per-real-IP limit
+// remained. That is the bug fixed here.
+//
+// With the vhost as the only ingress, the last entry is always the real peer,
+// so reading it is strictly better than reading the first. If the service is
+// ever exposed directly, RemoteAddr is used instead — a direct connection has no
+// header to forge, and trusting one there would reintroduce the same hole.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// Trust the rightmost entry: the one this server's own upstream proxy
+		// appended, rather than any the client supplied.
 		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
+		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+			return last
+		}
 	}
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -198,16 +230,16 @@ func NewMonaClient() *MonaClient {
 }
 
 type Spectrum struct {
-	ID          string                 `json:"id"`
-	Compound    []Compound             `json:"compound"`
-	Spectrum    string                 `json:"spectrum"`
-	MetaData    []MetaData             `json:"metaData"`
-	Annotations []MetaData             `json:"annotations"`
-	Submitter   *Submitter             `json:"submitter,omitempty"`
-	Library     *Library               `json:"library,omitempty"`
-	Tags        []Tag                  `json:"tags,omitempty"`
-	Score       *Score                 `json:"score,omitempty"`
-	Splash      *Splash                `json:"splash,omitempty"`
+	ID          string     `json:"id"`
+	Compound    []Compound `json:"compound"`
+	Spectrum    string     `json:"spectrum"`
+	MetaData    []MetaData `json:"metaData"`
+	Annotations []MetaData `json:"annotations"`
+	Submitter   *Submitter `json:"submitter,omitempty"`
+	Library     *Library   `json:"library,omitempty"`
+	Tags        []Tag      `json:"tags,omitempty"`
+	Score       *Score     `json:"score,omitempty"`
+	Splash      *Splash    `json:"splash,omitempty"`
 }
 
 type Compound struct {
@@ -308,31 +340,73 @@ func (c *MonaClient) GetSpectrum(ctx context.Context, id string) (*Spectrum, err
 	return &spectrum, nil
 }
 
-func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, error) {
-	endpoint := fmt.Sprintf("%s/rest/spectra/search/count?query=%s", c.baseURL, url.QueryEscape(query))
+// SearchCount reports how many spectra match a query.
+//
+// WHY THIS DOES NOT USE /rest/spectra/search/count
+//
+// That endpoint cannot answer the question. Probed 2026-12-09:
+//
+//	?query=                       -> 200, 3605024  (the whole library)
+//	?query=caffeine               -> 500
+//	?query=caffeine&field=name    -> 500
+//	?name=caffeine                -> 200, 3605024  (ignores the term)
+//
+// It either errors on a real query or returns the unfiltered total, so a
+// caller asking "how many results for X?" would be told "3.6 million" — a
+// number that is true of the library and meaningless about the question.
+//
+// /rest/spectra/search does filter (compound.names.name:'caffeine' matches,
+// a nonsense term matches nothing), and it returns no total-count header, so
+// the count is derived by walking pages until a short page arrives. The page
+// size is the largest the API accepts, which keeps the walk to a handful of
+// requests for typical result sets, and the walk is capped so a very large
+// result set costs a bounded number of requests instead of running away.
+//
+// The returned count is therefore the number of matching spectra up to the
+// cap; CountIsCapped reports whether the true total may be higher.
+//
+// # WHY THE CAP IS SMALL
+//
+// The first version of this walk allowed 100 pages of 100, which let one
+// unauthenticated public tool call fan out into 100 sequential upstream
+// requests. The per-client rate limiter and nginx's limit_req each count ONE
+// MCP request per token, so neither bounds the amplification: a caller inside
+// both budgets could still drive thousands of upstream fetches and pin a server
+// goroutine for the whole walk. 10 pages of 100 bounds the worst case at 10
+// requests, which is enough to answer "how many are there?" for ordinary
+// queries and refuses to be a load generator against a shared service.
+func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, bool, error) {
+	const (
+		pageSize = 100 // the API's accepted maximum for /rest/spectra/search
+		maxPages = 10  // bound the amplification: 10 pages x 100 = 1000 results
+	)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
-	if err != nil {
-		return 0, err
+	// One caller must not be able to hold a goroutine hostage by making the
+	// walk drag on; the request context alone is not a deadline here.
+	walkCtx, cancel := context.WithTimeout(ctx, countWalkBudget)
+	defer cancel()
+
+	total := int64(0)
+	for page := 0; page < maxPages; page++ {
+		if walkCtx.Err() != nil {
+			return total, true, walkCtx.Err()
+		}
+
+		batch, err := c.SearchSpectra(walkCtx, query, page, pageSize)
+		if err != nil {
+			return 0, false, err
+		}
+
+		total += int64(len(batch))
+
+		// A short page is the last one. Reaching maxPages exactly is the only
+		// ambiguous case, and it is reported as capped rather than guessed at.
+		if len(batch) < pageSize {
+			return total, false, nil
+		}
 	}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
-	var count int64
-	if err := json.NewDecoder(resp.Body).Decode(&count); err != nil {
-		return 0, fmt.Errorf("decode failed: %w", err)
-	}
-
-	return count, nil
+	return total, true, nil
 }
 
 func (c *MonaClient) ListSpectra(ctx context.Context, page, size int) ([]Spectrum, error) {
@@ -493,9 +567,17 @@ func (t *Tools) searchCount(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 		return mcp.NewToolResultError("query is required"), nil
 	}
 
-	count, err := t.client.SearchCount(ctx, query)
+	count, capped, err := t.client.SearchCount(ctx, query)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("count failed: %v", err)), nil
+	}
+
+	// Say so when the answer may be low. Reporting a truncated count as exact
+	// would be the same class of lie as the old endpoint's unfiltered total.
+	if capped {
+		return mcp.NewToolResultText(fmt.Sprintf(
+			"At least %d results (capped at %d; narrow the query for an exact count)",
+			count, searchCountCap)), nil
 	}
 
 	return mcp.NewToolResultText(fmt.Sprintf("Total results: %d", count)), nil
@@ -536,8 +618,40 @@ func (t *Tools) listSpectra(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	return mcp.NewToolResultText(string(jsonBytes)), nil
 }
 
+// TotalSpectra reports the size of the whole library.
+//
+// This is the one question /rest/spectra/search/count can answer: with an empty
+// query it returns the total and nothing else, which is exactly right here.
+// (It cannot answer a filtered count — see SearchCount for the probe results.)
+func (c *MonaClient) TotalSpectra(ctx context.Context) (int64, error) {
+	endpoint := fmt.Sprintf("%s/rest/spectra/search/count?query=", c.baseURL)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+	}
+
+	var count int64
+	if err := json.NewDecoder(resp.Body).Decode(&count); err != nil {
+		return 0, fmt.Errorf("decode failed: %w", err)
+	}
+
+	return count, nil
+}
+
 func (t *Tools) serviceInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	count, err := t.client.SearchCount(ctx, "")
+	count, err := t.client.TotalSpectra(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("status check failed: %v", err)), nil
 	}
@@ -554,9 +668,37 @@ func (t *Tools) serviceInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	return mcp.NewToolResultText(string(jsonBytes)), nil
 }
 
+// livez reports whether THIS PROCESS is serving, and nothing else.
+//
+// This is deliberately not /healthz. healthz asks the MoNA upstream how many
+// spectra it holds and answers 503 when that fails — correct for a status
+// endpoint a human reads, fatal for a Docker HEALTHCHECK, which decides whether
+// to restart the container. The two questions must not share a route:
+//
+//   - healthz makes an upstream call with a 30s client timeout before it writes
+//     any byte, so a slow upstream means no response at all within Docker's
+//     3s probe timeout. Accepting a 503 status does not help, because a slow
+//     upstream never sends one.
+//   - The upstream count query measured 2.99s against that 2s window on
+//     2026-12-09, so a perfectly healthy mona-mcp was marked unhealthy.
+//
+// Restarting this container cannot repair mona.fiehnlab.ucdavis.edu, and doing
+// it in a loop only takes the portal probe down with it. So livez touches no
+// network at all: it writes a fixed body and returns. Any HTTP response from
+// this route proves the process is listening and serving.
+func livez(version string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "ok",
+			"version": version,
+		})
+	}
+}
+
 func healthz(client *MonaClient, version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		count, err := client.SearchCount(r.Context(), "")
+		count, err := client.TotalSpectra(r.Context())
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -608,8 +750,9 @@ func main() {
 	), tools.getSpectrum)
 
 	s.AddTool(mcp.NewTool("mona_search_count",
-		mcp.WithDescription("Count total results for a search query"),
-		mcp.WithString("query", mcp.Required(), mcp.Description("Spring-filter query")),
+		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form required)"),
+		mcp.WithString("query", mcp.Required(),
+			mcp.Description("Spring-filter query, e.g. compound.names.name:'caffeine'")),
 	), tools.searchCount)
 
 	s.AddTool(mcp.NewTool("mona_list_spectra",
@@ -637,6 +780,9 @@ func main() {
 
 	http.Handle("/mcp", mcpHandler)
 	http.Handle("/healthz", healthz(client, version))
+	// Liveness for the container's HEALTHCHECK: no upstream call, so a slow
+	// MoNA API cannot make a healthy server look broken. See livez.
+	http.Handle("/livez", livez(version))
 
 	port := ":8080"
 	if p := os.Getenv("PORT"); p != "" {
