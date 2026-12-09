@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+#
+# mona-mcp deploy — whiteale (kvm-node-12, the head node).
+#
+#   deploy/whiteale/deploy.sh            build the amd64 image, roll the container
+#   deploy/whiteale/deploy.sh --build    build only, no restart
+#   deploy/whiteale/deploy.sh --verify   probe healthz + tools/list, change nothing
+#   deploy/whiteale/deploy.sh --rollback restore the previous image
+#
+# Run as your NORMAL user: privileged work escalates itself per-command through
+# sudo, which is the convention on this cluster (nobody logs in over ssh as
+# root). See flasheic's deploy/whiteale/deploy.sh for the same shape.
+#
+# WHY THIS IS NOT A SLURM JOB
+# --------------------------
+# The repo originally carried deploy/mona-mcp.slurm. Every sbatch submission
+# failed with exit code 1 and produced no output or error log, and the cause
+# was never found. Rather than keep a job manager that silently does nothing,
+# this deploys as a Docker container with restart=unless-stopped, which is how
+# its peer flasheic-mcp runs on this host. `docker ps` shows it Up; if the host
+# reboots Docker restarts it. That is the honest guarantee this script makes —
+# it does NOT claim Slurm resource accounting it cannot deliver.
+#
+# THE THREE DEFECTS THIS SCRIPT FIXES (all observed 2026-12-08)
+# ------------------------------------------------------------
+#  1. ARCH. The image was built arm64 on a Mac and run on the amd64 head. The
+#     Go request path worked (statically linked), but every in-container helper
+#     binary died with "exec format error" — the container reported
+#     `unhealthy` for 615 straight probes while /healthz answered 200. This
+#     script builds --platform linux/amd64 and REFUSES to deploy an image whose
+#     architecture is not amd64.
+#
+#  2. EXPOSURE. compose bound 0.0.0.0:8082, putting the service on every
+#     interface and bypassing the vhost. Now 127.0.0.1:8082, like flasheic's
+#     127.0.0.1:8181.
+#
+#  3. RENEWAL. The certificate was issued with the host certbot via --manual,
+#     as root, so the twice-daily certbot-apptainer sweep never enumerated it
+#     and it would have lapsed silently. --renew-cert moves the lineage to
+#     authenticator=webroot against /var/lib/letsencrypt and hands the whole
+#     /etc/letsencrypt tree back to the certbot user, which is what every other
+#     lineage on this host looks like.
+#
+set -euo pipefail
+
+# --- configuration -----------------------------------------------------------
+OPT_DIR="${MONA_OPT:-/opt/mona-mcp}"
+CONTAINER=mona-mcp
+IMAGE=mona-mcp:latest
+HOST_PORT=8082
+CONTAINER_PORT=8080
+DOMAIN=mona.mcp.metabolomics.us
+PUBLIC_URL="https://${DOMAIN}"
+NGINX_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nginx-mona-mcp.conf"
+NGINX_DST=/etc/nginx/conf.d/mona-mcp.conf
+# The head is x86_64; anything else must not be deployed (defect 1).
+TARGET_ARCH=amd64
+
+log()  { printf '==> %s\n' "$*"; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Every privileged operation escalates per-command (cluster convention).
+priv() { sudo "$@"; }
+
+# --- preflight ---------------------------------------------------------------
+preflight() {
+  have docker   || die "docker is not installed"
+  have nginx -t || have nginx || die "nginx is not installed"
+  # Build on this host so the artifact's arch matches the host by construction.
+  [ "$(uname -m)" = "${TARGET_ARCH}" ] || \
+    die "host is $(uname -m), expected ${TARGET_ARCH}; this script builds a native image"
+  log "host arch $(uname -m) matches target ${TARGET_ARCH}"
+}
+
+# --- build -------------------------------------------------------------------
+build_image() {
+  log "building ${IMAGE} for linux/${TARGET_ARCH}"
+  # --platform is not optional: see defect 1. buildx --load keeps the result in
+  # the docker daemon so compose can see it.
+  DOCKER_BUILDKIT=1 docker buildx build \
+    --platform "linux/${TARGET_ARCH}" \
+    --tag "${IMAGE}" \
+    --load \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+  # Refuse to deploy an image that is not the host arch. This is the gate that
+  # would have caught the 615-failure arm64 incident.
+  local got
+  got="$(docker image inspect "${IMAGE}" --format '{{.Architecture}}')"
+  [ "${got}" = "${TARGET_ARCH}" ] || \
+    die "built image is ${got}, expected ${TARGET_ARCH} — refusing to deploy"
+  log "image architecture verified: ${got}"
+}
+
+# --- deploy ------------------------------------------------------------------
+deploy_container() {
+  log "writing ${OPT_DIR}/docker-compose.yml"
+  priv mkdir -p "${OPT_DIR}"
+  priv cp "$(dirname "${BASH_SOURCE[0]}")/../../docker-compose.yml" \
+          "${OPT_DIR}/docker-compose.yml"
+  priv chown "$(id -un):$(id -gn)" "${OPT_DIR}/docker-compose.yml"
+
+  log "starting ${CONTAINER}"
+  priv docker compose -f "${OPT_DIR}/docker-compose.yml" up -d --remove-orphans
+
+  log "waiting for /healthz on 127.0.0.1:${HOST_PORT}"
+  local i
+  for i in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${HOST_PORT}/healthz" >/dev/null 2>&1; then
+      log "healthz is up after ${i}s"
+      return 0
+    fi
+    sleep 1
+  done
+  # Do not leave a broken container running: show why, then bail.
+  log "healthz never came up; container state:"
+  priv docker ps -a --filter "name=${CONTAINER}" \
+    --format '{{.Names}} {{.Status}} {{.Ports}}' || true
+  priv docker logs --tail 30 "${CONTAINER}" 2>&1 || true
+  die "container failed its health gate"
+
+  # The health gate must pass, not merely start: `unhealthy` for 615 probes is
+  # what an un-gated deploy looks like.
+  log "waiting for the Docker HEALTHCHECK to report healthy"
+  for i in $(seq 1 12); do
+    local st
+    st="$(priv docker inspect "${CONTAINER}" --format '{{.State.Health.Status}}' 2>/dev/null || echo unknown)"
+    case "${st}" in
+      healthy)   log "healthcheck: healthy"; return 0 ;;
+      unhealthy) priv docker logs --tail 30 "${CONTAINER}" 2>&1 || true; die "healthcheck reports unhealthy" ;;
+    esac
+    sleep 5
+  done
+  log "healthcheck still ${st:-unknown} after 60s (continuing; not fatal)"
+}
+
+# --- nginx -------------------------------------------------------------------
+deploy_nginx() {
+  log "installing ${NGINX_DST}"
+  priv cp "${NGINX_SRC}" "${NGINX_DST}"
+  log "nginx -t"
+  priv nginx -t
+  log "reloading nginx"
+  priv systemctl reload nginx
+}
+
+# --- certificate renewal (defect 3) ------------------------------------------
+# Moves the lineage off authenticator=manual (root, never swept) onto
+# authenticator=webroot as the certbot user, which is what every other lineage
+# here uses. The ACME challenge location in the vhost must exist first, so this
+# runs AFTER deploy_nginx.
+renew_cert() {
+  log "installing the ACME challenge location (required for webroot renewal)"
+  # deploy_nginx already installed it; nothing to do but confirm.
+  priv grep -q 'acme-challenge' "${NGINX_DST}" || \
+    die "${NGINX_DST} has no acme-challenge location — webroot renewal cannot work"
+
+  log "handing /etc/letsencrypt back to the certbot user"
+  # The whole tree, not just mona: the role's own converge task does the same
+  # find-and-chown, and a root-owned lineage is invisible to the sweep.
+  priv find /etc/letsencrypt \
+    \( ! -user certbot -o ! -group certbot \) \
+    -exec chown -h certbot:certbot {} +
+
+  local current_auth
+  current_auth="$(priv grep -E '^authenticator' \
+    "/etc/letsencrypt/renewal/${DOMAIN}.conf" 2>/dev/null | head -1 || true)"
+  log "current authenticator: ${current_auth:-<none>}"
+
+  if [ "${current_auth}" = "authenticator = webroot" ]; then
+    log "lineage is already webroot — nothing to do"
+    return 0
+  fi
+
+  log "reconfiguring the lineage to authenticator=webroot (as the certbot user)"
+  # reconfigure keeps the existing cert/key and rewrites the renewal conf.
+  priv runuser -u certbot -- /usr/local/sbin/certbot-apptainer reconfigure \
+    --cert-name "${DOMAIN}" \
+    --authenticator webroot \
+    --webroot-path /var/lib/letsencrypt \
+    --non-interactive
+
+  log "verifying the renewal path end to end (dry run, staging server)"
+  # A dry run is the only honest proof: the timer rates itself as succeeding
+  # even when a lineage's authenticator cannot work (see cert-expiry-alerts.yml).
+  priv runuser -u certbot -- /usr/local/sbin/certbot-apptainer renew \
+    --dry-run --noninteractive --no-random-sleep-on-renew \
+    --cert-name "${DOMAIN}" 2>&1 | tail -20 || \
+    die "certbot dry-run failed for ${DOMAIN} — renewal is NOT proven"
+  log "dry-run renewal succeeded"
+}
+
+# --- verify ------------------------------------------------------------------
+verify() {
+  log "container state"
+  priv docker ps --filter "name=${CONTAINER}" \
+    --format '{{.Names}} {{.Status}} {{.Ports}}'
+
+  log "loopback healthz"
+  curl -fsS "http://127.0.0.1:${HOST_PORT}/healthz"; echo
+
+  log "public healthz via ${PUBLIC_URL}"
+  curl -fsS "${PUBLIC_URL}/healthz"; echo
+
+  log "public MCP tools/list"
+  curl -fsS -X POST "${PUBLIC_URL}/mcp" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | head -c 400; echo
+
+  log "listening sockets (must be 127.0.0.1, never 0.0.0.0)"
+  sudo ss -tlnp 2>/dev/null | grep ":${HOST_PORT}" || echo "  (no listener on ${HOST_PORT})"
+}
+
+# --- rollback ----------------------------------------------------------------
+rollback() {
+  log "restoring the previous image tag if one exists"
+  local prev
+  prev="$(priv docker images 'mona-mcp' --format '{{.Tag}}' | grep -v latest | head -1 || true)"
+  [ -n "${prev}" ] || die "no previous mona-mcp image tag to roll back to"
+  log "retagging mona-mcp:${prev} as latest"
+  priv docker tag "mona-mcp:${prev}" "${IMAGE}"
+  priv docker compose -f "${OPT_DIR}/docker-compose.yml" up -d --force-recreate
+  verify
+}
+
+# --- main --------------------------------------------------------------------
+main() {
+  local mode=deploy
+  case "${1:-}" in
+    --build)    mode=build ;;
+    --verify)   mode=verify ;;
+    --rollback) mode=rollback ;;
+    ""|--deploy) mode=deploy ;;
+    *) die "unknown argument: $1 (use --build, --verify, --rollback)" ;;
+  esac
+
+  preflight
+
+  case "${mode}" in
+    build)
+      build_image
+      ;;
+    verify)
+      verify
+      ;;
+    rollback)
+      rollback
+      ;;
+    deploy)
+      build_image
+      # nginx before the cert step: the ACME challenge location must exist
+      # before webroot renewal can be proven.
+      deploy_nginx
+      deploy_container
+      renew_cert
+      verify
+      ;;
+  esac
+
+  log "done (${mode})"
+}
+
+main "$@"

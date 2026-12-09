@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 )
 
 const (
@@ -33,8 +33,8 @@ type rateLimiter struct {
 }
 
 type visitor struct {
-	tokens    int
-	lastSeen  time.Time
+	tokens   int
+	lastSeen time.Time
 }
 
 func newRateLimiter(rate, burst int, refill time.Duration) *rateLimiter {
@@ -198,16 +198,16 @@ func NewMonaClient() *MonaClient {
 }
 
 type Spectrum struct {
-	ID          string                 `json:"id"`
-	Compound    []Compound             `json:"compound"`
-	Spectrum    string                 `json:"spectrum"`
-	MetaData    []MetaData             `json:"metaData"`
-	Annotations []MetaData             `json:"annotations"`
-	Submitter   *Submitter             `json:"submitter,omitempty"`
-	Library     *Library               `json:"library,omitempty"`
-	Tags        []Tag                  `json:"tags,omitempty"`
-	Score       *Score                 `json:"score,omitempty"`
-	Splash      *Splash                `json:"splash,omitempty"`
+	ID          string     `json:"id"`
+	Compound    []Compound `json:"compound"`
+	Spectrum    string     `json:"spectrum"`
+	MetaData    []MetaData `json:"metaData"`
+	Annotations []MetaData `json:"annotations"`
+	Submitter   *Submitter `json:"submitter,omitempty"`
+	Library     *Library   `json:"library,omitempty"`
+	Tags        []Tag      `json:"tags,omitempty"`
+	Score       *Score     `json:"score,omitempty"`
+	Splash      *Splash    `json:"splash,omitempty"`
 }
 
 type Compound struct {

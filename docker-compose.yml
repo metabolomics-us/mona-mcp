@@ -1,0 +1,45 @@
+# mona-mcp on whiteale (kvm-node-12, the head).
+#
+#   sudo docker compose -f /opt/mona-mcp/docker-compose.yml up -d
+#
+# Two deliberate choices, each fixing a real defect:
+#
+#  1. ports are bound to 127.0.0.1 only. nginx is the sole intended consumer
+#     (mona.mcp.metabolomics.us -> 127.0.0.1:8082); binding 0.0.0.0 would put
+#     the service on every interface and on the cluster network, bypassing both
+#     the vhost and the rate limiter's X-Forwarded-For handling. The peer
+#     flasheic-mcp container does the same thing (127.0.0.1:8181).
+#
+#  2. The image must be built --platform linux/amd64. An arm64 image built on a
+#     Mac runs fine here for the Go request path but fails every in-container
+#     helper binary with "exec format error"; that is how this stack reported
+#     `unhealthy` for 615 straight probes while /healthz answered 200. The
+#     runtime image now carries a Go-built probe, so the check cannot mismatch.
+#
+# There is no `version:` key: Compose v2 ignores it and warns on every run.
+
+services:
+  mona-mcp:
+    image: mona-mcp:latest
+    container_name: mona-mcp
+    restart: unless-stopped
+    # Loopback only — see note 1 above.
+    ports:
+      - "127.0.0.1:8082:8080"
+    environment:
+      - PORT=8080
+      - VERSION=1.0.0
+    # The image declares its own HEALTHCHECK with the Go-built probe; these
+    # values match what the Dockerfile sets so an operator reading either file
+    # sees the same numbers.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mona-mcp-healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
