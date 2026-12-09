@@ -727,6 +727,72 @@ func healthz(cache *totalCache, version string) http.HandlerFunc {
 	}
 }
 
+// newServer registers every tool. All of them only read the public MoNA API,
+// so each is annotated read-only, non-destructive and idempotent: without the
+// annotations mcp-go reports readOnlyHint=false/destructiveHint=true, and
+// clients that honour them ask for confirmation before every search.
+func newServer(tools *Tools, version string) *mcpserver.MCPServer {
+	s := mcpserver.NewMCPServer(
+		"mona-mcp",
+		version,
+		mcpserver.WithToolCapabilities(false),
+		mcpserver.WithInstructions("MoNA MCP provides read-only access to the MassBank of North America spectral library (~3.6M spectra). Use mona_search_spectra for compound searches with Spring-filter syntax, mona_get_spectrum for full spectrum data by ID, and mona_service_info for database statistics."),
+	)
+
+	s.AddTool(mcp.NewTool("mona_search_spectra",
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+		mcp.WithDescription("Search MoNA spectra by compound name, InChIKey, or metadata using Spring-filter query syntax"),
+		mcp.WithString("query", mcp.Required(), mcp.Description("Spring-filter query (e.g., compound.names.name:'caffeine')")),
+		mcp.WithNumber("page", mcp.Description("Page number (0-indexed, default: 0)")),
+		mcp.WithNumber("size", mcp.Description("Page size (default: 10, max: 100)")),
+		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
+	), tools.searchSpectra)
+
+	s.AddTool(mcp.NewTool("mona_get_spectrum",
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+		mcp.WithDescription("Get full spectrum details by MoNA ID"),
+		mcp.WithString("id", mcp.Required(), mcp.Description("MoNA spectrum ID (e.g., MoNA_0000001)")),
+		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
+	), tools.getSpectrum)
+
+	s.AddTool(mcp.NewTool("mona_search_count",
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form required)"),
+		mcp.WithString("query", mcp.Required(),
+			mcp.Description("Spring-filter query, e.g. compound.names.name:'caffeine'")),
+	), tools.searchCount)
+
+	s.AddTool(mcp.NewTool("mona_list_spectra",
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+		mcp.WithDescription("List all spectra with pagination"),
+		mcp.WithNumber("page", mcp.Description("Page number (0-indexed, default: 0)")),
+		mcp.WithNumber("size", mcp.Description("Page size (default: 10, max: 100)")),
+		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
+	), tools.listSpectra)
+
+	s.AddTool(mcp.NewTool("mona_service_info",
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+		mcp.WithDescription("Get MoNA service status and database statistics"),
+	), tools.serviceInfo)
+
+	return s
+}
+
 func main() {
 	client := NewMonaClient()
 	tools := &Tools{client: client}
@@ -736,43 +802,7 @@ func main() {
 		version = v
 	}
 
-	s := mcpserver.NewMCPServer(
-		"mona-mcp",
-		version,
-		mcpserver.WithToolCapabilities(false),
-		mcpserver.WithInstructions("MoNA MCP provides read-only access to the MassBank of North America spectral library (~3.6M spectra). Use mona_search_spectra for compound searches with Spring-filter syntax, mona_get_spectrum for full spectrum data by ID, and mona_service_info for database statistics."),
-	)
-
-	s.AddTool(mcp.NewTool("mona_search_spectra",
-		mcp.WithDescription("Search MoNA spectra by compound name, InChIKey, or metadata using Spring-filter query syntax"),
-		mcp.WithString("query", mcp.Required(), mcp.Description("Spring-filter query (e.g., compound.names.name:'caffeine')")),
-		mcp.WithNumber("page", mcp.Description("Page number (0-indexed, default: 0)")),
-		mcp.WithNumber("size", mcp.Description("Page size (default: 10, max: 100)")),
-		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
-	), tools.searchSpectra)
-
-	s.AddTool(mcp.NewTool("mona_get_spectrum",
-		mcp.WithDescription("Get full spectrum details by MoNA ID"),
-		mcp.WithString("id", mcp.Required(), mcp.Description("MoNA spectrum ID (e.g., MoNA_0000001)")),
-		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
-	), tools.getSpectrum)
-
-	s.AddTool(mcp.NewTool("mona_search_count",
-		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form required)"),
-		mcp.WithString("query", mcp.Required(),
-			mcp.Description("Spring-filter query, e.g. compound.names.name:'caffeine'")),
-	), tools.searchCount)
-
-	s.AddTool(mcp.NewTool("mona_list_spectra",
-		mcp.WithDescription("List all spectra with pagination"),
-		mcp.WithNumber("page", mcp.Description("Page number (0-indexed, default: 0)")),
-		mcp.WithNumber("size", mcp.Description("Page size (default: 10, max: 100)")),
-		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
-	), tools.listSpectra)
-
-	s.AddTool(mcp.NewTool("mona_service_info",
-		mcp.WithDescription("Get MoNA service status and database statistics"),
-	), tools.serviceInfo)
+	s := newServer(tools, version)
 
 	// Streamable HTTP transport (stateless, like cts-lite)
 	streamable := mcpserver.NewStreamableHTTPServer(s, mcpserver.WithStateLess(true))
