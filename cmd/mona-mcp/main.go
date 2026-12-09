@@ -696,26 +696,34 @@ func livez(version string) http.HandlerFunc {
 	}
 }
 
-func healthz(client *MonaClient, version string) http.HandlerFunc {
+func healthz(cache *totalCache, version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		count, err := client.TotalSpectra(r.Context())
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"status": "degraded",
-				"error":  err.Error(),
-			})
+		snap := cache.snapshot()
+		w.Header().Set("Content-Type", "application/json")
+		body := map[string]interface{}{
+			"version":  version,
+			"base_url": monaBaseURL,
+		}
+		if !snap.OKAt.IsZero() {
+			body["total_spectra"] = snap.Count
+			body["checked_at"] = snap.OKAt.UTC().Format(time.RFC3339)
+		}
+		if snap.healthy(time.Now(), cache.maxAge) {
+			body["status"] = "ok"
+			json.NewEncoder(w).Encode(body)
 			return
 		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":        "ok",
-			"version":       version,
-			"total_spectra": count,
-			"base_url":      monaBaseURL,
-		})
+		body["status"] = "degraded"
+		switch {
+		case snap.Err != nil:
+			body["error"] = snap.Err.Error()
+		case !snap.Attempted:
+			body["error"] = "upstream not checked yet"
+		default:
+			body["error"] = "last successful upstream check is stale"
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(body)
 	}
 }
 
@@ -779,7 +787,11 @@ func main() {
 	mcpHandler = corsMiddleware(mcpHandler)
 
 	http.Handle("/mcp", mcpHandler)
-	http.Handle("/healthz", healthz(client, version))
+	// healthz answers from a background-refreshed library total, never by
+	// calling MoNA per request. See totalCache.
+	totals := newTotalCache(client.TotalSpectra, 5*time.Minute)
+	go totals.run(context.Background())
+	http.Handle("/healthz", healthz(totals, version))
 	// Liveness for the container's HEALTHCHECK: no upstream call, so a slow
 	// MoNA API cannot make a healthy server look broken. See livez.
 	http.Handle("/livez", livez(version))
