@@ -308,31 +308,57 @@ func (c *MonaClient) GetSpectrum(ctx context.Context, id string) (*Spectrum, err
 	return &spectrum, nil
 }
 
-func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, error) {
-	endpoint := fmt.Sprintf("%s/rest/spectra/search/count?query=%s", c.baseURL, url.QueryEscape(query))
+// SearchCount reports how many spectra match a query.
+//
+// WHY THIS DOES NOT USE /rest/spectra/search/count
+//
+// That endpoint cannot answer the question. Probed 2026-12-09:
+//
+//	?query=                       -> 200, 3605024  (the whole library)
+//	?query=caffeine               -> 500
+//	?query=caffeine&field=name    -> 500
+//	?name=caffeine                -> 200, 3605024  (ignores the term)
+//
+// It either errors on a real query or returns the unfiltered total, so a
+// caller asking "how many results for X?" would be told "3.6 million" — a
+// number that is true of the library and meaningless about the question.
+//
+// /rest/spectra/search does filter (compound.names.name:'caffeine' matches,
+// a nonsense term matches nothing), and it returns no total-count header, so
+// the count is derived by walking pages until a short page arrives. The page
+// size is the largest the API accepts, which keeps the walk to a handful of
+// requests for typical result sets, and the walk is capped so a very large
+// result set costs a bounded number of requests instead of running away.
+//
+// The returned count is therefore the number of matching spectra up to the
+// cap; CountIsCapped reports whether the true total may be higher.
+func (c *MonaClient) SearchCount(ctx context.Context, query string) (int64, bool, error) {
+	const (
+		pageSize = 100 // the API's accepted maximum for /rest/spectra/search
+		maxPages = 100 // bound the walk: 100 pages x 100 = 10k results
+	)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
-	if err != nil {
-		return 0, err
+	total := int64(0)
+	for page := 0; page < maxPages; page++ {
+		if ctx.Err() != nil {
+			return total, false, ctx.Err()
+		}
+
+		batch, err := c.SearchSpectra(ctx, query, page, pageSize)
+		if err != nil {
+			return 0, false, err
+		}
+
+		total += int64(len(batch))
+
+		// A short page is the last one. Reaching maxPages exactly is the only
+		// ambiguous case, and it is reported as capped rather than guessed at.
+		if len(batch) < pageSize {
+			return total, false, nil
+		}
 	}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
-	var count int64
-	if err := json.NewDecoder(resp.Body).Decode(&count); err != nil {
-		return 0, fmt.Errorf("decode failed: %w", err)
-	}
-
-	return count, nil
+	return total, true, nil
 }
 
 func (c *MonaClient) ListSpectra(ctx context.Context, page, size int) ([]Spectrum, error) {
@@ -493,9 +519,16 @@ func (t *Tools) searchCount(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 		return mcp.NewToolResultError("query is required"), nil
 	}
 
-	count, err := t.client.SearchCount(ctx, query)
+	count, capped, err := t.client.SearchCount(ctx, query)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("count failed: %v", err)), nil
+	}
+
+	// Say so when the answer may be low. Reporting a truncated count as exact
+	// would be the same class of lie as the old endpoint's unfiltered total.
+	if capped {
+		return mcp.NewToolResultText(fmt.Sprintf(
+			"At least %d results (capped at 10000; narrow the query for an exact count)", count)), nil
 	}
 
 	return mcp.NewToolResultText(fmt.Sprintf("Total results: %d", count)), nil
@@ -536,8 +569,40 @@ func (t *Tools) listSpectra(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 	return mcp.NewToolResultText(string(jsonBytes)), nil
 }
 
+// TotalSpectra reports the size of the whole library.
+//
+// This is the one question /rest/spectra/search/count can answer: with an empty
+// query it returns the total and nothing else, which is exactly right here.
+// (It cannot answer a filtered count — see SearchCount for the probe results.)
+func (c *MonaClient) TotalSpectra(ctx context.Context) (int64, error) {
+	endpoint := fmt.Sprintf("%s/rest/spectra/search/count?query=", c.baseURL)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+	}
+
+	var count int64
+	if err := json.NewDecoder(resp.Body).Decode(&count); err != nil {
+		return 0, fmt.Errorf("decode failed: %w", err)
+	}
+
+	return count, nil
+}
+
 func (t *Tools) serviceInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	count, err := t.client.SearchCount(ctx, "")
+	count, err := t.client.TotalSpectra(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("status check failed: %v", err)), nil
 	}
@@ -556,7 +621,7 @@ func (t *Tools) serviceInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 
 func healthz(client *MonaClient, version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		count, err := client.SearchCount(r.Context(), "")
+		count, err := client.TotalSpectra(r.Context())
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -608,8 +673,9 @@ func main() {
 	), tools.getSpectrum)
 
 	s.AddTool(mcp.NewTool("mona_search_count",
-		mcp.WithDescription("Count total results for a search query"),
-		mcp.WithString("query", mcp.Required(), mcp.Description("Spring-filter query")),
+		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form required)"),
+		mcp.WithString("query", mcp.Required(),
+			mcp.Description("Spring-filter query, e.g. compound.names.name:'caffeine'")),
 	), tools.searchCount)
 
 	s.AddTool(mcp.NewTool("mona_list_spectra",
