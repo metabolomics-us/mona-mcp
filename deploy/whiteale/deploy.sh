@@ -84,6 +84,23 @@ preflight() {
 # --- build -------------------------------------------------------------------
 build_image() {
   log "building ${IMAGE} for linux/${TARGET_ARCH}"
+
+  # Keep a way back. Every build re-tags mona-mcp:latest, so without this the
+  # previous image becomes a dangling <none>:<none> that `docker images mona-mcp`
+  # does not list — which is how --rollback came to have nothing to roll back to.
+  # It could never have worked: no step ever created a second tag.
+  if priv docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+    local prev_tag
+    prev_tag="prev-$(date -u +%Y%m%dT%H%M%SZ)"
+    log "retagging the current image as ${IMAGE%:*}:${prev_tag} before rebuilding"
+    priv docker tag "${IMAGE}" "${IMAGE%:*}:${prev_tag}"
+    # Only one previous image is kept; more would accumulate forever on a
+    # repeatedly-deployed host.
+    priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
+      | grep '^prev-' | sort | head -n -1 \
+      | while read -r old; do priv docker rmi "${IMAGE%:*}:${old}" >/dev/null 2>&1 || true; done
+  fi
+
   # --platform is not optional: see defect 1. buildx --load keeps the result in
   # the docker daemon so compose can see it.
   DOCKER_BUILDKIT=1 docker buildx build \
@@ -234,11 +251,15 @@ verify() {
 
 # --- rollback ----------------------------------------------------------------
 rollback() {
-  log "restoring the previous image tag if one exists"
+  log "restoring the most recent previous image"
+  # build_image retags the outgoing image as prev-<timestamp> before it builds,
+  # so exactly one is available here. Sorting descending picks the newest.
   local prev
-  prev="$(priv docker images 'mona-mcp' --format '{{.Tag}}' | grep -v latest | head -1 || true)"
-  [ -n "${prev}" ] || die "no previous mona-mcp image tag to roll back to"
-  log "retagging mona-mcp:${prev} as latest"
+  prev="$(priv docker images "${IMAGE%:*}" --format '{{.Tag}}' \
+    | grep '^prev-' | sort -r | head -1 || true)"
+  [ -n "${prev}" ] || die "no previous mona-mcp image to roll back to"
+  log "current latest is $(priv docker image inspect "${IMAGE}" --format '{{.Id}}' 2>/dev/null || echo absent)"
+  log "restoring mona-mcp:${prev}"
   priv docker tag "mona-mcp:${prev}" "${IMAGE}"
   priv docker compose -f "${OPT_DIR}/docker-compose.yml" up -d --force-recreate
   verify

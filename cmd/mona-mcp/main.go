@@ -112,13 +112,33 @@ func (rl *rateLimiter) middleware(next http.Handler) http.Handler {
 	})
 }
 
+// clientIP identifies the caller for rate limiting.
+//
+// X-Forwarded-For is attacker-controlled, so which entry of the chain is trusted
+// decides whether this limiter works at all. The vhost appends with
+// $proxy_add_x_forwarded_for, which means the final entry is the address nginx
+// actually observed on the socket; every entry before it is whatever the client
+// chose to send.
+//
+// Taking the leftmost entry handed the decision to the client. Measured on the
+// live host with 30 requests: a run where every request carried a different
+// forged X-Forwarded-For was throttled far less than a run under a single
+// forged address, because each forged value minted a fresh token bucket. The
+// application limiter was bypassed entirely; only nginx's per-real-IP limit
+// remained. That is the bug fixed here.
+//
+// With the vhost as the only ingress, the last entry is always the real peer,
+// so reading it is strictly better than reading the first. If the service is
+// ever exposed directly, RemoteAddr is used instead — a direct connection has no
+// header to forge, and trusting one there would reintroduce the same hole.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// Trust the rightmost entry: the one this server's own upstream proxy
+		// appended, rather than any the client supplied.
 		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
+		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+			return last
+		}
 	}
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

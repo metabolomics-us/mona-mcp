@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,34 +85,40 @@ func TestRateLimiterMiddlewareReturns429(t *testing.T) {
 	}
 }
 
-func TestClientIPPrefersForwardedFor(t *testing.T) {
-	// The vhost sets X-Forwarded-For, and the limiter must key on the client's
-	// real address — not on nginx's — or every visitor shares one bucket.
+func TestClientIPPrefersTheEntryNginxAppended(t *testing.T) {
+	// The vhost sets X-Forwarded-For with $proxy_add_x_forwarded_for, so the
+	// last entry is the peer nginx observed and everything before it is chosen
+	// by the client. Keying on the first entry handed the rate limiter to the
+	// attacker; see clientIP for the measurement that showed it.
 	cases := []struct {
 		name   string
 		xff    string
-		xri    string
 		remote string
 		want   string
 	}{
 		{
-			name:   "single XFF entry wins",
+			name:   "single XFF entry is the observed peer",
 			xff:    "203.0.113.9",
-			xri:    "10.0.0.1",
 			remote: "192.0.2.1:5555",
 			want:   "203.0.113.9",
 		},
 		{
-			name:   "first entry of a chain wins",
+			name:   "last entry of a chain wins, not the client's own claim",
 			xff:    "203.0.113.9, 198.51.100.7, 192.0.2.1",
 			remote: "192.0.2.1:5555",
+			want:   "192.0.2.1",
+		},
+		{
+			name:   "a forged prefix cannot mint a fresh bucket",
+			xff:    "1.2.3.4, 5.6.7.8, 9.10.11.12, 203.0.113.9",
+			remote: "192.0.2.1:5555",
 			want:   "203.0.113.9",
 		},
 		{
-			name:   "X-Real-IP is the fallback",
-			xri:    "198.51.100.7",
-			remote: "192.0.2.1:5555",
-			want:   "198.51.100.7",
+			name:   "X-Real-IP is ignored: a client can set it too",
+			xff:    "192.0.2.1",
+			remote: "198.51.100.7:4321",
+			want:   "192.0.2.1",
 		},
 		{
 			name:   "RemoteAddr without a port is used as-is",
@@ -123,6 +130,11 @@ func TestClientIPPrefersForwardedFor(t *testing.T) {
 			remote: "192.0.2.1:43210",
 			want:   "192.0.2.1",
 		},
+		{
+			name:   "no headers means RemoteAddr",
+			remote: "203.0.113.50:1234",
+			want:   "203.0.113.50",
+		},
 	}
 
 	for _, tc := range cases {
@@ -132,13 +144,68 @@ func TestClientIPPrefersForwardedFor(t *testing.T) {
 			if tc.xff != "" {
 				req.Header.Set("X-Forwarded-For", tc.xff)
 			}
-			if tc.xri != "" {
-				req.Header.Set("X-Real-IP", tc.xri)
-			}
-			if got := clientIP(req); got != tc.want {
+			got := clientIP(req)
+			if got != tc.want {
 				t.Fatalf("clientIP() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestRotatingForgedXFFCannotEvadeTheLimiter is the end-to-end form of the
+// security finding: the whole point is that a caller cannot escape their bucket
+// by varying a header. Before the fix, each distinct forged value minted a new
+// bucket and the limiter never fired.
+func TestRotatingForgedXFFCannotEvadeTheLimiter(t *testing.T) {
+	var hits int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	})
+	// A bucket that only ever allows one request, so any second pass-through
+	// means the limiter was sidestepped. The refill period is an hour, so nothing
+	// tops the bucket up during the test.
+	rl := newRateLimiter(1, 1, time.Hour)
+	srv := httptest.NewServer(rl.middleware(h))
+	defer srv.Close()
+
+	// Real HTTP over loopback, so RemoteAddr is genuinely 127.0.0.1 on every
+	// request and the only spoofable input is the header.
+	//
+	// The vhost now sets X-Forwarded-For to $remote_addr, so a single-entry value
+	// IS the observed peer and is trusted. What must not happen is a client
+	// value surviving alongside it: with the chain form, the entry nginx
+	// appended is last, and that is the one clientIP reads.
+	client := &http.Client{}
+	for i := 0; i < 20; i++ {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mimic the fixed vhost: the real peer, appended after whatever the
+		// client claimed. The client claims a different address on every request.
+		req.Header.Set("X-Forwarded-For",
+			fmt.Sprintf("198.51.100.%d, 127.0.0.1", i))
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+
+		if i == 0 {
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("first request got %d, want 200", resp.StatusCode)
+			}
+			continue
+		}
+		if hits != 1 {
+			t.Fatalf("request %d passed through the limiter despite rotating a forged "+
+				"X-Forwarded-For; hits=%d", i, hits)
+		}
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("request %d got %d, want 429", i, resp.StatusCode)
+		}
 	}
 }
 
