@@ -593,10 +593,11 @@ type Tools struct {
 
 func (t *Tools) searchSpectra(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
-	query, _ := args["query"].(string)
-	if query == "" {
-		return mcp.NewToolResultError("query is required"), nil
+	plan, err := planSearch(paramsFromArgs(args))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
+	query := plan.Query
 
 	page := 0
 	if p, ok := args["page"].(float64); ok {
@@ -654,10 +655,11 @@ func (t *Tools) getSpectrum(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 
 func (t *Tools) searchCount(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
-	query, _ := args["query"].(string)
-	if query == "" {
-		return mcp.NewToolResultError("query is required"), nil
+	plan, err := planSearch(paramsFromArgs(args))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
+	query := plan.Query
 
 	count, capped, err := t.client.SearchCount(ctx, query)
 	if err != nil {
@@ -828,7 +830,7 @@ func newServer(tools *Tools, version string) *mcpserver.MCPServer {
 		"mona-mcp",
 		version,
 		mcpserver.WithToolCapabilities(false),
-		mcpserver.WithInstructions("MoNA MCP provides read-only access to the MassBank of North America spectral library (~3.6M spectra). Use mona_search_spectra for compound searches with Spring-filter syntax, mona_get_spectrum for full spectrum data by ID, and mona_service_info for database statistics."),
+		mcpserver.WithInstructions("MoNA MCP provides read-only access to the MassBank of North America spectral library (~3.6M spectra). Search with mona_search_spectra / mona_search_count using the structured parameters (name, inchikey, splash, cas, formula, id, library, tag, ion_mode, ms_level): the server builds the correct, indexed query for the current MoNA API. Do not write old MoNA syntax (==, =q=, =match=, exists()); raw queries are validated and rejected with the correct form. Use mona_get_spectrum for full spectrum data by ID and mona_service_info for database statistics."),
 	)
 
 	s.AddTool(mcp.NewTool("mona_search_spectra",
@@ -836,8 +838,19 @@ func newServer(tools *Tools, version string) *mcpserver.MCPServer {
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(true),
-		mcp.WithDescription("Search MoNA spectra by compound name, InChIKey, or metadata using Spring-filter query syntax. A plain-text query without filter syntax (e.g. caffeine, or an InChIKey) is run as a partial keyword match instead. Slow upstream queries (unindexed InChIKey or metaData.value filters) fail after 20 s with a suggestion."),
-		mcp.WithString("query", mcp.Required(), mcp.Description("Spring-filter query (e.g., compound.names.name:'caffeine')")),
+		mcp.WithDescription("Search MoNA spectra. Give structured parameters (name, inchikey, splash, cas, formula, id, library, tag, ion_mode, ms_level; combined with AND) and mona-mcp builds a correct, indexed query for MoNA's current API; or give an advanced query. Invalid or old-syntax queries are rejected with the correct form instead of being sent. Upstream calls time out after 20 s."),
+		mcp.WithString("query", mcp.Description("Advanced: a Spring-filter expression or plain text. "+queryHelp)),
+		mcp.WithString("name", mcp.Description("Exact compound name; tried as given, lower-case, Capitalised and UPPER-case (MoNA names are case-sensitive)")),
+		mcp.WithString("name_contains", mcp.Description("Substring of a compound name (pattern match, ~3 s)")),
+		mcp.WithString("inchikey", mcp.Description("Full InChIKey, e.g. RYYVLZVUVIJVGH-UHFFFAOYSA-N")),
+		mcp.WithString("splash", mcp.Description("Full SPLASH, e.g. splash10-01p9-0900000000-c13f5d64017762ce8009")),
+		mcp.WithString("cas", mcp.Description("CAS number, e.g. 58-08-2 (not combinable with formula)")),
+		mcp.WithString("formula", mcp.Description("Molecular formula, e.g. C8H10N4O2 (not combinable with cas)")),
+		mcp.WithString("id", mcp.Description("MoNA spectrum id")),
+		mcp.WithString("library", mcp.Description("Library name, e.g. MassBank")),
+		mcp.WithString("tag", mcp.Description("Spectrum tag, e.g. LC-MS, GC-MS")),
+		mcp.WithString("ion_mode", mcp.Description("positive or negative (not combinable with ms_level)")),
+		mcp.WithString("ms_level", mcp.Description("MS1, MS2, ... (not combinable with ion_mode)")),
 		mcp.WithNumber("page", mcp.Description("Page number (0-indexed, default: 0)")),
 		mcp.WithNumber("size", mcp.Description("Page size (default: 10, max: 100)")),
 		mcp.WithBoolean("include_full_data", mcp.Description("Include full spectrum text and molFile (default: false)")),
@@ -858,9 +871,19 @@ func newServer(tools *Tools, version string) *mcpserver.MCPServer {
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(true),
-		mcp.WithDescription("Count spectra matching a Spring-filter query (field-qualified form recommended; exact, one upstream request). Plain text is counted by keyword match, capped at 1000"),
-		mcp.WithString("query", mcp.Required(),
-			mcp.Description("Spring-filter query, e.g. compound.names.name:'caffeine'")),
+		mcp.WithDescription("Count spectra exactly, with the same parameters as mona_search_spectra (one upstream request). Plain-text keyword queries are counted by walking results, capped at 1000."),
+		mcp.WithString("query", mcp.Description("Advanced: a Spring-filter expression or plain text. "+queryHelp)),
+		mcp.WithString("name", mcp.Description("Exact compound name; tried as given, lower-case, Capitalised and UPPER-case (MoNA names are case-sensitive)")),
+		mcp.WithString("name_contains", mcp.Description("Substring of a compound name (pattern match, ~3 s)")),
+		mcp.WithString("inchikey", mcp.Description("Full InChIKey, e.g. RYYVLZVUVIJVGH-UHFFFAOYSA-N")),
+		mcp.WithString("splash", mcp.Description("Full SPLASH, e.g. splash10-01p9-0900000000-c13f5d64017762ce8009")),
+		mcp.WithString("cas", mcp.Description("CAS number, e.g. 58-08-2 (not combinable with formula)")),
+		mcp.WithString("formula", mcp.Description("Molecular formula, e.g. C8H10N4O2 (not combinable with cas)")),
+		mcp.WithString("id", mcp.Description("MoNA spectrum id")),
+		mcp.WithString("library", mcp.Description("Library name, e.g. MassBank")),
+		mcp.WithString("tag", mcp.Description("Spectrum tag, e.g. LC-MS, GC-MS")),
+		mcp.WithString("ion_mode", mcp.Description("positive or negative (not combinable with ms_level)")),
+		mcp.WithString("ms_level", mcp.Description("MS1, MS2, ... (not combinable with ion_mode)")),
 	), tools.searchCount)
 
 	s.AddTool(mcp.NewTool("mona_list_spectra",
