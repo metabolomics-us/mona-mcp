@@ -17,6 +17,31 @@ mona-mcp is a standalone MCP server providing read-only access to the MassBank o
 3. **nginx** configured on whiteale with reverse proxy
 4. **SLURM** access on whiteale for job submission
 
+### ⚠️ deploy.sh must run ON THE HOST, not from a Mac
+
+The `deploy/whiteale/deploy.sh` script **must be executed directly on whiteale** (an x86_64 host). It will **not work from a Mac** or any ARM64 machine.
+
+**Why:** The `preflight()` function (line 62) reads `uname -m` and refuses to run on anything other than `x86_64` or `amd64`. This is intentional: the script builds a native Docker image that matches the host architecture. whiteale is x86_64, so the script only works there.
+
+**If you try to run it from a Mac**, you'll see:
+```
+ERROR: host is arm64, expected x86_64/amd64; this script builds a native image
+```
+
+**Correct usage:**
+```bash
+# SSH to whiteale first
+ssh wohlgemuth@whiteale.fiehnlab.ucdavis.edu
+
+# Then run the script on the host
+/opt/mona-mcp/deploy.sh           # full deploy
+/opt/mona-mcp/deploy.sh --verify  # verify only
+/opt/mona-mcp/deploy.sh --build   # build only
+/opt/mona-mcp/deploy.sh --rollback # restore previous image
+```
+
+The script accepts no arguments for deploy mode (just `deploy.sh` or `deploy.sh --deploy`). Valid flags: `--build`, `--verify`, `--rollback`.
+
 ## Deployment Steps
 
 ### 1. Build the binary
