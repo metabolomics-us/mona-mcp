@@ -21,26 +21,33 @@ mona-mcp is a standalone MCP server providing read-only access to the MassBank o
 
 The `deploy/whiteale/deploy.sh` script **must be executed directly on whiteale** (an x86_64 host). It will **not work from a Mac** or any ARM64 machine.
 
-**Why:** The `preflight()` function (line 62) reads `uname -m` and refuses to run on anything other than `x86_64` or `amd64`. This is intentional: the script builds a native Docker image that matches the host architecture. whiteale is x86_64, so the script only works there.
+**Why:** `preflight()` reads the local `uname -m` and refuses anything other than `x86_64`/`amd64` (deploy/whiteale/deploy.sh:78). This is intentional: the script builds a native Docker image matching the host architecture. whiteale is x86_64, so the check fails on a Mac.
+
+Note this checks the **local** machine even when you intend to deploy remotely — the script has no remote mode. That is what makes it host-only.
 
 **If you try to run it from a Mac**, you'll see:
 ```
 ERROR: host is arm64, expected x86_64/amd64; this script builds a native image
 ```
 
-**Correct usage:**
+**Correct usage** — the script is not installed at a fixed host path. Run it from a checkout on the host:
+
 ```bash
 # SSH to whiteale first
 ssh wohlgemuth@whiteale.fiehnlab.ucdavis.edu
 
-# Then run the script on the host
-/opt/mona-mcp/deploy.sh           # full deploy
-/opt/mona-mcp/deploy.sh --verify  # verify only
-/opt/mona-mcp/deploy.sh --build   # build only
-/opt/mona-mcp/deploy.sh --rollback # restore previous image
+# From a checkout on the host:
+cd ~/mona-mcp && ./deploy/whiteale/deploy.sh            # full deploy
+cd ~/mona-mcp && ./deploy/whiteale/deploy.sh --verify   # verify only, changes nothing
+cd ~/mona-mcp && ./deploy/whiteale/deploy.sh --build    # build only, no restart
+cd ~/mona-mcp && ./deploy/whiteale/deploy.sh --rollback # restore previous image
 ```
 
-The script accepts no arguments for deploy mode (just `deploy.sh` or `deploy.sh --deploy`). Valid flags: `--build`, `--verify`, `--rollback`.
+`/opt/mona-mcp/` holds only `docker-compose.yml`; there is no `deploy.sh` there.
+
+**Modes:** deploy mode takes no argument — invoke it bare (`deploy.sh`) or with `--deploy`; both are accepted (`""|--deploy` in `main()`). The other valid flags are `--build`, `--verify`, `--rollback`; anything else dies with `unknown argument`.
+
+**Rollback:** every deploy re-tags the image that was serving immediately before it as `mona-mcp:prev`, so `--rollback` restores exactly one generation back.
 
 ## Deployment Steps
 
