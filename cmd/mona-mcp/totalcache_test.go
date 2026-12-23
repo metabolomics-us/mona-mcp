@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -107,5 +108,40 @@ func TestRunRefreshesImmediately(t *testing.T) {
 			t.Fatal("run did not refresh at start-up")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRunRetriesAFailedRefreshBeforeTheNextInterval(t *testing.T) {
+	calls := 0
+	cache := newTotalCache(func(context.Context) (int64, error) {
+		calls++ // only run's goroutine calls this
+		if calls < 4 {
+			return 0, errors.New("lookup failed")
+		}
+		return 7, nil
+	}, time.Hour)
+	cache.retry = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go cache.run(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for !cache.snapshot().healthy(time.Now(), cache.maxAge) {
+		if time.Now().After(deadline) {
+			t.Fatal("still degraded; the failed refresh was not retried")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestServiceInfoUsesTheCachedTotalOnlyWhileItIsHealthy(t *testing.T) {
+	client := closedPortClient(t) // any upstream call fails
+	cache := newTotalCache(func(context.Context) (int64, error) { return 42, nil }, time.Minute)
+	tools := &Tools{client: client, totals: cache}
+	if _, err := tools.total(context.Background()); err == nil {
+		t.Fatal("with no cached total, MoNA must be asked")
+	}
+	cache.refresh(context.Background())
+	if n, err := tools.total(context.Background()); err != nil || n != 42 {
+		t.Fatalf("total = %d, %v; want the cached 42", n, err)
 	}
 }

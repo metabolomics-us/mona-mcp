@@ -21,6 +21,7 @@ import (
 type totalCache struct {
 	fetch    func(context.Context) (int64, error)
 	interval time.Duration // between background refreshes
+	retry    time.Duration // before the first retry of a failed refresh; doubles up to interval
 	timeout  time.Duration // per refresh attempt
 	maxAge   time.Duration // a success older than this no longer counts as healthy
 
@@ -42,6 +43,7 @@ func newTotalCache(fetch func(context.Context) (int64, error), interval time.Dur
 	return &totalCache{
 		fetch:    fetch,
 		interval: interval,
+		retry:    min(15*time.Second, interval),
 		timeout:  60 * time.Second,
 		maxAge:   3 * interval,
 	}
@@ -66,17 +68,24 @@ func (c *totalCache) refresh(ctx context.Context) {
 	}
 }
 
-// run refreshes immediately and then every interval until ctx ends.
+// run refreshes immediately and then every interval until ctx ends. After a
+// failure it retries sooner, so one lost request does not leave /healthz
+// degraded for a whole interval.
 func (c *totalCache) run(ctx context.Context) {
-	c.refresh(ctx)
-	t := time.NewTicker(c.interval)
-	defer t.Stop()
+	wait := c.retry
 	for {
+		c.refresh(ctx)
+		next := c.interval
+		if c.snapshot().Err != nil {
+			next = wait
+			wait = min(2*wait, c.interval)
+		} else {
+			wait = c.retry
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			c.refresh(ctx)
+		case <-time.After(next):
 		}
 	}
 }
