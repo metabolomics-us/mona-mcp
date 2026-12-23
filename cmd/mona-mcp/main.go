@@ -589,6 +589,7 @@ func filterSpectrumFields(s Spectrum, includeFullSpectrum bool) map[string]inter
 
 type Tools struct {
 	client *MonaClient
+	totals *totalCache // nil: always ask MoNA
 }
 
 func (t *Tools) searchSpectra(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -744,8 +745,19 @@ func (c *MonaClient) TotalSpectra(ctx context.Context) (int64, error) {
 	return count, nil
 }
 
+// total is the library size: the one /healthz keeps fresh, or, while that is
+// not healthy, a direct answer from MoNA (2-7 s).
+func (t *Tools) total(ctx context.Context) (int64, error) {
+	if t.totals != nil {
+		if snap := t.totals.snapshot(); snap.healthy(time.Now(), t.totals.maxAge) {
+			return snap.Count, nil
+		}
+	}
+	return t.client.TotalSpectra(ctx)
+}
+
 func (t *Tools) serviceInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	count, err := t.client.TotalSpectra(ctx)
+	count, err := t.total(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("status check failed: %v", err)), nil
 	}
@@ -910,7 +922,8 @@ func newServer(tools *Tools, version string) *mcpserver.MCPServer {
 
 func main() {
 	client := NewMonaClient()
-	tools := &Tools{client: client}
+	totals := newTotalCache(client.TotalSpectra, 5*time.Minute)
+	tools := &Tools{client: client, totals: totals}
 
 	version := "1.0.0"
 	if v := os.Getenv("VERSION"); v != "" {
@@ -934,7 +947,6 @@ func main() {
 	http.Handle("/mcp", mcpHandler)
 	// healthz answers from a background-refreshed library total, never by
 	// calling MoNA per request. See totalCache.
-	totals := newTotalCache(client.TotalSpectra, 5*time.Minute)
 	go totals.run(context.Background())
 	http.Handle("/healthz", healthz(totals, version))
 	// Liveness for the container's HEALTHCHECK: no upstream call, so a slow
